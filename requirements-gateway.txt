@@ -1,0 +1,8 @@
+# Extra dependencies for a Modbus GATEWAY machine only.
+# The portal server does not need these - install them next to the RS485 bus.
+#
+#   pip install -r requirements-gateway.txt
+#   python manage.py poll_modbus --port COM3 --unit 1 --dry-run --once
+
+pymodbus==3.6.9
+pyserial==3.5

@@ -1,0 +1,181 @@
+"""Batch worker — the other half of the queue-based ingestion pipeline.
+
+The MQTT worker only enqueues; this command does everything else: validate,
+handle unsynced clocks, and issue ONE bulk upsert per pulled batch instead of a
+DB round-trip per reading.
+
+Run it as its own process (see docker-compose.yml `queue-worker`), separate
+from both the MQTT worker and the API server. This is the piece to scale out if
+ingestion throughput ever needs it — the MQTT worker rarely does, since its only
+job is the cheap enqueue.
+"""
+
+import json
+import logging
+import os
+import socket
+import time
+
+from asgiref.sync import async_to_sync
+from channels.layers import get_channel_layer
+from django.core.management.base import BaseCommand
+from django.db import transaction
+from django.utils import timezone
+
+from devices.models import Device, DeviceReading
+from devices.queue_client import ack, ensure_consumer_group, read_batch
+from devices.services import (
+    build_reading_instance,
+    extract_device_id,
+    get_or_create_device,
+    normalize_reading,
+    should_save_message,
+    validate_message,
+)
+from devices.signals import recompute_aggregate
+
+logger = logging.getLogger(__name__)
+
+# Every column build_reading_defaults() sets — the upsert's update_fields.
+# Keep in sync with devices.services.build_reading_defaults().
+UPSERT_FIELDS = [
+    "voltage", "current", "power", "dc_voltage", "dc_current", "temperature",
+    "humidity", "grid_connected", "power_factor", "fault_bitmask", "hw_fault",
+    "voltage_a", "voltage_b", "voltage_c",
+    "current_a", "current_b", "current_c",
+    "voltage_ab", "voltage_bc", "voltage_ca",
+    "grid_frequency", "reactive_power", "apparent_power",
+    "mppt_inputs", "active_faults", "active_alarms", "fault_words",
+    "total_dc_power", "pv_strings",
+    "today_energy_kwh", "total_energy_kwh",
+    "today_runtime_hours", "total_runtime_hours",
+    "internal_temperature", "heatsink_temperature",
+    "insulation_resistance", "leakage_current", "efficiency", "device_status",
+    "metrics", "queued_offline", "timestamp_is_estimated",
+]
+
+BATCH_COUNT = 100
+BLOCK_MS = 2000
+
+
+class Command(BaseCommand):
+    help = "Consume the Redis-buffered MQTT queue and bulk-write readings."
+
+    def handle(self, *args, **options):
+        ensure_consumer_group()
+        consumer_name = f"{socket.gethostname()}-{os.getpid()}"
+        self.channel_layer = get_channel_layer()
+        self.stdout.write(
+            self.style.SUCCESS(f"Starting device queue consumer ({consumer_name})...")
+        )
+
+        while True:
+            try:
+                entries = read_batch(consumer_name, count=BATCH_COUNT, block_ms=BLOCK_MS)
+                if not entries:
+                    continue
+                self._process_batch(entries)
+            except Exception:
+                logger.exception("Queue consumer loop error — retrying in 3s")
+                time.sleep(3)
+
+    def _process_batch(self, entries):
+        objs = []
+        # One status update per device per batch, not per reading.
+        # Last-write-wins within the batch, matching arrival order.
+        device_touch = {}
+        hour_touches = set()
+        saw_data = False
+        msg_ids = []
+
+        for msg_id, fields in entries:
+            msg_ids.append(msg_id)
+            topic = fields.get("topic", "")
+            payload = fields.get("payload", "")
+
+            try:
+                data = json.loads(payload)
+            except json.JSONDecodeError:
+                logger.warning("Dropping unparseable payload from queue | topic=%s", topic)
+                continue
+
+            if not should_save_message(data):
+                continue
+
+            # A device may batch several readings into one message.
+            points = data if isinstance(data, list) else [data]
+            first_point = points[0] if points and isinstance(points[0], dict) else {}
+            device_id = extract_device_id(topic, first_point)
+            if not device_id:
+                logger.warning("Could not extract device_id | topic=%s", topic)
+                continue
+
+            try:
+                device = get_or_create_device(device_id)
+            except Exception:
+                logger.exception("Failed to resolve device | device_id=%s", device_id)
+                continue
+
+            for point in points:
+                if not isinstance(point, dict):
+                    logger.warning("Skipping non-object entry | device_id=%s", device_id)
+                    continue
+                try:
+                    cleaned = validate_message(point)
+                    normalized = normalize_reading(device_id, cleaned)
+                    obj, is_estimated = build_reading_instance(device, normalized)
+                    objs.append(obj)
+                    hour_touches.add(
+                        (device.pk, obj.timestamp.replace(minute=0, second=0, microsecond=0))
+                    )
+                    device_touch[device.pk] = {
+                        "last_ingest_at": timezone.now(),
+                        "last_ingest_was_backlog": bool(normalized.queued_offline),
+                        "last_ingest_was_quarantined": is_estimated,
+                    }
+                    saw_data = True
+                except Exception:
+                    # One bad reading must never abort the rest of the batch.
+                    logger.exception("Failed to process queued point | device_id=%s", device_id)
+
+        if objs:
+            with transaction.atomic():
+                # update_conflicts makes a backlog replay or a QoS-1 redelivery
+                # overwrite the existing row rather than raising on the
+                # (device, timestamp) unique key.
+                DeviceReading.objects.bulk_create(
+                    objs,
+                    update_conflicts=True,
+                    unique_fields=["device", "timestamp"],
+                    update_fields=UPSERT_FIELDS,
+                )
+                for device_pk, touch in device_touch.items():
+                    Device.objects.filter(pk=device_pk).update(**touch)
+
+            # bulk_create does not fire post_save, so aggregates are recomputed
+            # here — once per affected hour instead of once per reading.
+            for device_pk, hour_start in hour_touches:
+                try:
+                    recompute_aggregate(Device.objects.get(pk=device_pk), hour_start)
+                except Exception:
+                    logger.exception(
+                        "Failed to recompute aggregate | device_pk=%s hour=%s",
+                        device_pk,
+                        hour_start,
+                    )
+
+            self.stdout.write(
+                f"{timezone.now().isoformat()} batch processed | "
+                f"messages={len(entries)} readings={len(objs)} devices={len(device_touch)}"
+            )
+
+        if self.channel_layer and saw_data:
+            # A nudge only — each socket re-reads its own owner's devices.
+            async_to_sync(self.channel_layer.group_send)(
+                "device_updates",
+                {"type": "device_message", "timestamp": timezone.now().isoformat()},
+            )
+
+        # ACK only after a successful write: an unacked message is re-claimable
+        # by a restarted worker instead of silently lost.
+        ack(msg_ids)

@@ -1,0 +1,33 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local settings & databases
+*.sqlite3
+*.log
+logs/
+
+# Static/media — collected inside the container
+media/
+static/
+staticfiles/
+
+# Virtual envs and secrets
+.env
+.env.*
+!.env.example
+.venv
+venv/
+env/
+ENV/
+
+# VCS & editors
+.git
+.gitignore
+.vscode
+.idea
+
+# Build artifacts
+build/
+dist/

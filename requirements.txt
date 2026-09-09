@@ -1,0 +1,40 @@
+# Core
+Django>=4.2,<5.0
+asgiref==3.8.1
+sqlparse==0.5.3
+tzdata==2025.2
+whitenoise==6.9.0
+python-dotenv==1.1.0
+
+# REST & Auth
+djangorestframework==3.16.0
+djangorestframework-simplejwt==5.5.0
+django-cors-headers==4.7.0
+django-filter==25.1
+
+# Channels & WebSockets
+channels==4.2.2
+daphne==4.2.0
+
+# Database
+psycopg2-binary==2.9.9
+gunicorn==23.0.0
+
+# MQTT / IoT
+paho-mqtt==2.1.0
+
+# Ingestion queue
+redis==6.1.0
+
+# Twisted / WebSocket stack (pulled in by daphne — pinned for reproducibility)
+Twisted==24.11.0
+autobahn==24.4.2
+txaio==23.1.1
+zope.interface==7.2
+incremental==24.7.2
+constantly==23.10.4
+hyperlink==21.0.0
+Automat==25.4.16
+service-identity==24.2.0
+cryptography==45.0.3
+pyOpenSSL==25.1.0

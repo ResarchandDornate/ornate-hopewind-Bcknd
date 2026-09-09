@@ -1,0 +1,78 @@
+services:
+  web:
+    build: .
+    container_name: krishna_web
+    environment:
+      ROLE: web
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    depends_on:
+      - db
+      - redis
+    restart: unless-stopped
+
+  # Subscribes to the broker and enqueues. Kept separate from the API so a slow
+  # request path can never stall message receipt.
+  mqtt-worker:
+    build: .
+    container_name: krishna_mqtt
+    environment:
+      ROLE: mqtt
+    env_file:
+      - .env
+    depends_on:
+      - redis
+      - mosquitto
+    restart: unless-stopped
+
+  # Drains the Redis stream and bulk-writes. Scale this one out (not the MQTT
+  # worker) if ingestion throughput ever needs more capacity.
+  queue-worker:
+    build: .
+    container_name: krishna_queue
+    environment:
+      ROLE: queue
+    env_file:
+      - .env
+    depends_on:
+      - db
+      - redis
+    restart: unless-stopped
+
+  db:
+    image: postgres:15
+    container_name: krishna_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-krishna_box}
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    container_name: krishna_redis
+    restart: unless-stopped
+    # Ingestion buffer, not a cache — persist so a restart does not drop
+    # messages the batch worker has not acked yet.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: krishna_mosquitto
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto_data:/mosquitto/data
+
+volumes:
+  postgres_data:
+  redis_data:
+  mosquitto_data:

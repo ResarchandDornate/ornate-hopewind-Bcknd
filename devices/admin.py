@@ -1,0 +1,48 @@
+from django.contrib import admin
+
+from .models import Activation, Device, DeviceAggregate, DeviceReading, Manufacturer
+
+
+@admin.register(Manufacturer)
+class ManufacturerAdmin(admin.ModelAdmin):
+    list_display = ["company_name", "country", "email", "phone"]
+    search_fields = ["company_name", "country", "gst_number"]
+    list_filter = ["country"]
+
+
+@admin.register(Device)
+class DeviceAdmin(admin.ModelAdmin):
+    list_display = [
+        "id", "name", "serial_number", "device_type", "manufacturer",
+        "user", "is_hidden", "last_ingest_at",
+    ]
+    list_filter = ["device_type", "manufacturer", "is_hidden", "installation_date"]
+    search_fields = ["name", "serial_number", "address", "city"]
+    readonly_fields = ["last_ingest_at", "last_ingest_was_backlog", "last_ingest_was_quarantined"]
+
+
+@admin.register(DeviceReading)
+class DeviceReadingAdmin(admin.ModelAdmin):
+    list_display = [
+        "device", "timestamp", "voltage", "current", "power",
+        "temperature", "grid_connected", "hw_fault", "queued_offline",
+    ]
+    list_filter = ["timestamp", "grid_connected", "hw_fault", "queued_offline"]
+    search_fields = ["device__name", "device__serial_number"]
+    date_hierarchy = "timestamp"
+
+
+@admin.register(DeviceAggregate)
+class DeviceAggregateAdmin(admin.ModelAdmin):
+    list_display = ["device", "measurement_time", "energy_generated", "avg_power", "data_points_count"]
+    list_filter = ["measurement_time"]
+    search_fields = ["device__name", "device__serial_number"]
+    date_hierarchy = "measurement_time"
+
+
+@admin.register(Activation)
+class ActivationAdmin(admin.ModelAdmin):
+    list_display = ["device", "user", "activation_time"]
+    list_filter = ["activation_time", "user"]
+    search_fields = ["device__name", "device__serial_number"]
+    date_hierarchy = "activation_time"
