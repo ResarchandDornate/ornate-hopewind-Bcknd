@@ -218,6 +218,7 @@ Publish to `device/<serial_number>/data`:
   "grid_connected": 1,
   "fault_bitmask": "0x00000000",
   "hw_fault": 0,
+  "inverter_id": 3,
   "timestamp": "2026-01-15 10:30:00"
 }
 ```
@@ -227,6 +228,12 @@ Publish to `device/<serial_number>/data`:
   reading is still stored, flagged.
 - Add a `queued_offline` key (any value) on points replayed from the device's
   offline buffer.
+- `inverter_id` is the Modbus slave address (1-247) of the unit that produced
+  the reading, for devices polled over a shared RS485 bus. `manage.py
+  poll_modbus` stamps it automatically; direct MQTT publishers leave it out and
+  it stores as NULL. Aliases: `unit`, `unit_id`, `slave_id`. An address outside
+  1-247 is dropped rather than stored, and never costs the reading. Filter with
+  `?inverter_id=3` on the readings endpoint.
 - Power is taken from the payload when present, otherwise derived as V × I.
 - Any key the schema does not model is preserved in `DeviceReading.metrics`, so
   a firmware revision does not need a migration to stop losing data.

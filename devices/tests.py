@@ -9,6 +9,7 @@ from django.utils import timezone
 
 from .models import Device, DeviceAggregate, DeviceReading, Manufacturer
 from .services import (
+    build_reading_defaults,
     build_reading_instance,
     extract_device_id,
     normalize_reading,
@@ -459,3 +460,94 @@ class ChartEndpointTests(TestCase):
             "/api/devices/devices/comparison/",
         ):
             self.assertEqual(anon.get(path).status_code, 401, path)
+
+
+class InverterIdTests(TestCase):
+    """The Modbus slave address carried alongside telemetry.
+
+    One RS485 bus holds several inverters behind a single gateway, so a reading
+    that does not say which unit answered cannot be traced back to hardware.
+    """
+
+    def test_parsed_from_payload(self):
+        n = normalize_reading("KB-1", validate_message({"VG": 231.0, "inverter_id": 3}))
+        self.assertEqual(n.inverter_id, 3)
+
+    def test_accepts_gateway_aliases(self):
+        for key in ("inverter_id", "unit", "unit_id", "slave_id"):
+            n = normalize_reading("KB-1", validate_message({"VG": 231.0, key: 7}))
+            self.assertEqual(n.inverter_id, 7, key)
+
+    def test_string_form_is_coerced(self):
+        # Firmware JSON often quotes numbers.
+        n = normalize_reading("KB-1", validate_message({"VG": 231.0, "inverter_id": "12"}))
+        self.assertEqual(n.inverter_id, 12)
+
+    def test_absent_stays_none_for_direct_mqtt_devices(self):
+        n = normalize_reading("KB-1", validate_message({"VG": 231.0}))
+        self.assertIsNone(n.inverter_id)
+
+    def test_out_of_range_address_is_dropped_not_stored(self):
+        # Modbus addresses only 1-247. Storing 0 or 999 would put a value in the
+        # column that can never match a real unit on the bus.
+        for bad in (0, 248, 999, -1, "abc", None, True):
+            n = normalize_reading("KB-1", validate_message({"VG": 231.0, "inverter_id": bad}))
+            self.assertIsNone(n.inverter_id, bad)
+
+    def test_bad_address_does_not_lose_the_reading(self):
+        n = normalize_reading("KB-1", validate_message({"VG": 231.0, "IG": 4.0, "inverter_id": 0}))
+        self.assertIsNone(n.inverter_id)
+        self.assertEqual(n.voltage, Decimal("231.00"))
+
+    def test_not_duplicated_into_metrics(self):
+        # It has a column now, so it must not also land in the catch-all blob.
+        n = normalize_reading("KB-1", validate_message({"VG": 231.0, "inverter_id": 3}))
+        self.assertNotIn("inverter_id", n.metrics)
+
+    def test_persisted_on_the_reading_row(self):
+        user = User.objects.create_user(email="unit@test.com", password="x")
+        device = Device.objects.create(user=user, name="Inv", serial_number="HW-UNIT-3")
+        n = normalize_reading("HW-UNIT-3", validate_message({
+            "VG": 231.0, "IG": 4.0, "inverter_id": 3,
+            "timestamp": "2026-01-15 10:30:00",
+        }))
+        instance, _ = build_reading_instance(device, n)
+        instance.save()
+        self.assertEqual(DeviceReading.objects.get(pk=instance.pk).inverter_id, 3)
+
+
+class HopewindPayloadInverterIdTests(TestCase):
+    """The gateway stamps the address it polled, so the two ends agree."""
+
+    def test_gateway_includes_the_polled_unit(self):
+        from .protocols import hopewind as hw
+
+        payload = hw.to_portal_payload({"power_w": 1000.0}, "HW-123", inverter_id=5)
+        self.assertEqual(payload["inverter_id"], 5)
+        # And it survives the round trip back through ingestion.
+        self.assertEqual(normalize_reading("HW-123", validate_message(payload)).inverter_id, 5)
+
+    def test_omitted_when_no_bus_context(self):
+        from .protocols import hopewind as hw
+
+        self.assertNotIn("inverter_id", hw.to_portal_payload({"power_w": 1000.0}, "HW-123"))
+
+
+class UpsertFieldSyncTests(TestCase):
+    """The batch upsert must write every column build_reading_defaults() sets.
+
+    A field missing from UPSERT_FIELDS is silently NOT updated on conflict, so
+    a redelivery or backlog replay leaves a stale value behind — which looks
+    like corrupt data rather than a missing config line.
+    """
+
+    def test_upsert_fields_cover_every_default(self):
+        from .management.commands.consume_device_queue import UPSERT_FIELDS
+
+        n = normalize_reading("KB-1", validate_message({"VG": 231.0}))
+        expected = set(build_reading_defaults(n)) | {"timestamp_is_estimated"}
+        self.assertEqual(
+            expected - set(UPSERT_FIELDS),
+            set(),
+            "columns written by build_reading_defaults() but absent from UPSERT_FIELDS",
+        )

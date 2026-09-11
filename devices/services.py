@@ -73,6 +73,7 @@ KNOWN_PAYLOAD_KEYS = {
     # Envelope
     "grid_connected", "fault_bitmask", "hw_fault",
     "timestamp", "queued_offline", "device_id", "serial_number",
+    "inverter_id", "unit", "unit_id", "slave_id",
 }
 
 # PV string keys look like PV1_V / PV1_I / PV1_P (or pv1_v ...). Matched by
@@ -258,6 +259,8 @@ class NormalizedReading:
     leakage_current: Optional[Decimal] = None
     efficiency: Optional[Decimal] = None
     device_status: Optional[str] = None
+    # Modbus slave address behind a gateway; None for direct MQTT publishers.
+    inverter_id: Optional[int] = None
     queued_offline: bool = False
     metrics: Dict[str, Any] = field(default_factory=dict)
 
@@ -286,6 +289,23 @@ def _as_float(value: Any, default: Optional[float] = 0.0) -> Optional[float]:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _as_unit_address(value: Any) -> Optional[int]:
+    """Coerce a Modbus slave address to an int in 1-247, else None.
+
+    Accepts the string form ("3") that JSON-from-firmware often carries, and
+    rejects 0 and 248+ — both are outside the protocol's addressable range, so
+    storing them would put a value in the column that can never match a real
+    unit on the bus.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        unit = int(value)
+    except (TypeError, ValueError):
+        return None
+    return unit if 1 <= unit <= 247 else None
 
 
 def _dec(value: Any, places: int = 2) -> Optional[Decimal]:
@@ -381,6 +401,14 @@ def validate_message(data: Dict[str, Any]) -> Dict[str, Any]:
 
     raw_state = _first_present(data, "status", "device_status")
     cleaned["DEVICE_STATUS"] = str(raw_state)[:50] if raw_state is not None else None
+
+    # Modbus slave address of the inverter behind a gateway. Out-of-range or
+    # unparseable values become None rather than failing the reading — the same
+    # rule every other field here follows, and a bad address is no reason to
+    # lose otherwise good telemetry.
+    cleaned["INVERTER_ID"] = _as_unit_address(
+        _first_present(data, "inverter_id", "unit", "unit_id", "slave_id")
+    )
 
     # Explicit grid/link flag when the firmware sends one; None means "fall back
     # to the voltage heuristic in normalize_reading".
@@ -504,6 +532,7 @@ def normalize_reading(device_id: str, cleaned: Dict[str, Any]) -> NormalizedRead
         leakage_current=_dec(cleaned.get("I_LEAK"), 3),
         efficiency=_dec(efficiency),
         device_status=cleaned.get("DEVICE_STATUS"),
+        inverter_id=cleaned.get("INVERTER_ID"),
         queued_offline=bool(cleaned.get("queued_offline", False)),
         metrics=cleaned.get("EXTRA") or {},
     )
@@ -557,6 +586,7 @@ def build_reading_defaults(normalized: NormalizedReading) -> Dict[str, Any]:
         "leakage_current": normalized.leakage_current,
         "efficiency": normalized.efficiency,
         "device_status": normalized.device_status,
+        "inverter_id": normalized.inverter_id,
         "metrics": normalized.metrics,
         "queued_offline": normalized.queued_offline,
     }

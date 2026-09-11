@@ -558,13 +558,24 @@ def decode_device_info(registers: Dict[int, int]) -> Dict[str, Any]:
     return info
 
 
-def to_portal_payload(telemetry: Dict[str, Any], serial_number: str) -> Dict[str, Any]:
+def to_portal_payload(
+    telemetry: Dict[str, Any],
+    serial_number: str,
+    inverter_id: Optional[int] = None,
+) -> Dict[str, Any]:
     """Map decoded telemetry onto the JSON the portal's MQTT ingestion expects.
 
     Kept here, beside the register map, so the gateway that polls Modbus and the
     backend that consumes MQTT agree on one contract by construction.
+
+    `inverter_id` is the Modbus slave address the telemetry was read from. It is
+    optional so a caller with no bus context still works, but the gateway always
+    knows it and should pass it: several inverters share one RS485 bus, and
+    without it a reading cannot be traced back to the unit that produced it.
     """
     payload: Dict[str, Any] = {"device_id": serial_number}
+    if inverter_id is not None:
+        payload["inverter_id"] = inverter_id
 
     direct = {
         "voltage_ab": "Uab",

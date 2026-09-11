@@ -24,10 +24,10 @@ class DeviceAdmin(admin.ModelAdmin):
 @admin.register(DeviceReading)
 class DeviceReadingAdmin(admin.ModelAdmin):
     list_display = [
-        "device", "timestamp", "voltage", "current", "power",
+        "device", "inverter_id", "timestamp", "voltage", "current", "power",
         "temperature", "grid_connected", "hw_fault", "queued_offline",
     ]
-    list_filter = ["timestamp", "grid_connected", "hw_fault", "queued_offline"]
+    list_filter = ["timestamp", "inverter_id", "grid_connected", "hw_fault", "queued_offline"]
     search_fields = ["device__name", "device__serial_number"]
     date_hierarchy = "timestamp"
 

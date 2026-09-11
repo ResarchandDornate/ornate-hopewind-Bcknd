@@ -51,6 +51,7 @@ UPSERT_FIELDS = [
     "today_runtime_hours", "total_runtime_hours",
     "internal_temperature", "heatsink_temperature",
     "insulation_resistance", "leakage_current", "efficiency", "device_status",
+    "inverter_id",
     "metrics", "queued_offline", "timestamp_is_estimated",
 ]
 

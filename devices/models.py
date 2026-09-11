@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 import logging
 
 from django.conf import settings
-from django.core.validators import MinValueValidator
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.db.models import Sum
 from django.db.models.functions import TruncWeek, TruncYear
@@ -445,6 +445,20 @@ class DeviceReading(models.Model):
     # "Fault"...). Distinct from Device.live_status, which is what the BACKEND
     # concludes from ingestion timing — the two disagree usefully.
     device_status = models.CharField(max_length=50, null=True, blank=True)
+
+    # Modbus slave address (1-247) of the inverter that produced this reading.
+    # One RS485 bus carries several inverters behind a single gateway, so the
+    # serial alone does not say WHICH unit answered — that matters when a
+    # gateway is misconfigured and two units answer on one address, or when a
+    # unit's serial register is unreadable and it falls back to HW-UNIT-<n>.
+    # Null for devices that publish MQTT directly and have no Modbus bus.
+    inverter_id = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        db_index=True,
+        validators=[MinValueValidator(1), MaxValueValidator(247)],
+        help_text="Modbus slave address (1-247) behind the gateway, if polled over RS485.",
+    )
 
     # Raw fault/alarm words keyed by name, e.g. {"fault_word_3": 256}. Kept
     # alongside the decoded labels so a bit this firmware revision does not

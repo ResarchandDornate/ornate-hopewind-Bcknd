@@ -676,6 +676,8 @@ class DeviceReadingViewSet(viewsets.ModelViewSet):
         "hw_fault": ["exact"],
         "queued_offline": ["exact"],
         "timestamp": ["gte", "lte"],
+        # Isolate one inverter on a shared RS485 bus, e.g. ?inverter_id=3.
+        "inverter_id": ["exact", "isnull"],
     }
     # `id` is monotonic with ARRIVAL order, so ?ordering=-id returns the
     # most-recently-RECEIVED readings regardless of reading time — that is how

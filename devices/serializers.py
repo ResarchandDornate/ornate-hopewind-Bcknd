@@ -114,7 +114,7 @@ class DeviceReadingSerializer(serializers.ModelSerializer):
             "temperature", "humidity", "internal_temperature", "heatsink_temperature",
             "insulation_resistance", "leakage_current", "efficiency",
             # Status
-            "device_status", "fault_bitmask", "hw_fault",
+            "device_status", "inverter_id", "fault_bitmask", "hw_fault",
             "active_faults", "active_alarms", "fault_words",
             "metrics", "queued_offline", "timestamp_is_estimated", "created_at",
         ]

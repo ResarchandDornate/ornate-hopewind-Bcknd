@@ -144,7 +144,7 @@ class Command(BaseCommand):
         telemetry = hw.decode_telemetry(registers, rated_power_kw=rated)
 
         serial = info.get("serial_number") or f"HW-UNIT-{unit}"
-        payload = hw.to_portal_payload(telemetry, serial)
+        payload = hw.to_portal_payload(telemetry, serial, inverter_id=unit)
         payload["timestamp"] = time.strftime("%Y-%m-%d %H:%M:%S")
         if info.get("sw_version_dc_ac"):
             payload["firmware"] = info["sw_version_dc_ac"]
