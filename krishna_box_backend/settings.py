@@ -33,6 +33,11 @@ ALLOWED_EMAIL_DOMAINS = [
 ]
 
 INSTALLED_APPS = [
+    # Must precede django.contrib.staticfiles: it is what makes
+    # `manage.py runserver` an ASGI server, so the WebSocket routes in
+    # asgi.py are served in development too (Channels 4 dropped its own
+    # runserver). Production runs daphne directly.
+    "daphne",
     "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",
