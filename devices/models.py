@@ -351,11 +351,17 @@ class DeviceReading(models.Model):
     humidity = models.FloatField(null=True, blank=True)
     power_factor = models.DecimalField(max_digits=5, decimal_places=4, null=True, blank=True)
     grid_connected = models.BooleanField(default=False)
+    # Was max_length=10, sized for a 32-bit mask ("0x" + 8 hex). The Hopewind
+    # datalogger concatenates THREE 16-bit Modbus fault words into one string
+    # ("0x%04X%04X%04X" in mqtt_payload.c), i.e. 14 characters — so every real
+    # reading from that firmware was rejected outright with
+    # "value too long for type character varying(10)". 32 leaves room for a
+    # 64-bit mask or a fourth fault word without another migration.
     fault_bitmask = models.CharField(
-        max_length=10,
+        max_length=32,
         null=True,
         blank=True,
-        help_text="32-bit fault mask as a hex string, e.g. 0x00000000 (0 = no faults)",
+        help_text="Fault mask as a hex string, e.g. 0x00000000 or 0x000200000000 (0 = no faults)",
     )
     hw_fault = models.BooleanField(default=False, help_text="Hardware fault flag from the device")
 
@@ -452,12 +458,19 @@ class DeviceReading(models.Model):
     # gateway is misconfigured and two units answer on one address, or when a
     # unit's serial register is unreadable and it falls back to HW-UNIT-<n>.
     # Null for devices that publish MQTT directly and have no Modbus bus.
+    # 0 = the device publishes MQTT directly and has no Modbus bus behind it.
+    # 1-247 = the slave address of one inverter on a shared RS485 bus.
+    #
+    # Deliberately NOT nullable. It is part of the row's identity (see Meta), and
+    # Postgres treats NULLs as distinct in a unique key — so a nullable column
+    # here would stop deduplicating direct-MQTT devices entirely, letting a
+    # backlog replay write every point twice. A 0 sentinel keeps one plain
+    # unique constraint that ON CONFLICT can actually target.
     inverter_id = models.PositiveSmallIntegerField(
-        null=True,
-        blank=True,
+        default=0,
         db_index=True,
-        validators=[MinValueValidator(1), MaxValueValidator(247)],
-        help_text="Modbus slave address (1-247) behind the gateway, if polled over RS485.",
+        validators=[MaxValueValidator(247)],
+        help_text="Modbus slave address (1-247) behind the gateway; 0 if published directly.",
     )
 
     # Raw fault/alarm words keyed by name, e.g. {"fault_word_3": 256}. Kept
@@ -496,7 +509,18 @@ class DeviceReading(models.Model):
         return f"{self.device.serial_number} @ {self.timestamp:%Y-%m-%d %H:%M:%S}"
 
     class Meta:
-        unique_together = (("device", "timestamp"),)
+        # Identity is (device, inverter_id, timestamp) — NOT (device, timestamp).
+        #
+        # One gateway fans out up to 247 Modbus slaves behind a SINGLE Device row,
+        # and they all report on the same poll cycle, so they share a timestamp to
+        # the second. Under the old (device, timestamp) key the first slave won and
+        # every other one collided and was discarded — 31 of 32 readings silently
+        # lost on a full bus.
+        #
+        # Must stay a plain unique_together, not a pair of partial constraints:
+        # the batch worker upserts with bulk_create(update_conflicts=True), and
+        # Postgres cannot match ON CONFLICT against a *partial* unique index.
+        unique_together = (("device", "inverter_id", "timestamp"),)
         ordering = ["-timestamp"]
         verbose_name = "Device Reading"
         verbose_name_plural = "Device Readings"
@@ -504,6 +528,8 @@ class DeviceReading(models.Model):
             models.Index(fields=["timestamp"]),
             models.Index(fields=["device", "timestamp"]),
             models.Index(fields=["device", "-timestamp"]),
+            # Per-inverter history for one gateway is the main detail-page query.
+            models.Index(fields=["device", "inverter_id", "-timestamp"]),
         ]
 
 
@@ -520,6 +546,16 @@ class DeviceAggregate(models.Model):
         related_name="aggregates",
         verbose_name="Device",
         db_index=True,
+    )
+    # Which Modbus slave behind the gateway this hour belongs to; 0 for a device
+    # that publishes MQTT directly. Without this, the 32 inverters on one bus
+    # collapse into a single hourly row and per-inverter generation — the whole
+    # point of monitoring them separately — cannot be recovered.
+    inverter_id = models.PositiveSmallIntegerField(
+        default=0,
+        db_index=True,
+        validators=[MaxValueValidator(247)],
+        help_text="Modbus slave address this aggregate covers; 0 if published directly.",
     )
     measurement_time = models.DateTimeField(
         verbose_name="Measurement Time",
@@ -548,7 +584,10 @@ class DeviceAggregate(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        unique_together = (("device", "measurement_time"),)
+        # One row per (device, inverter, hour) — see DeviceReading.Meta for why
+        # this is a plain unique_together over a 0-sentinel rather than partial
+        # constraints over a nullable column.
+        unique_together = (("device", "inverter_id", "measurement_time"),)
         ordering = ["-measurement_time"]
         verbose_name = "Device Aggregate"
         verbose_name_plural = "Device Aggregates"
@@ -556,6 +595,7 @@ class DeviceAggregate(models.Model):
             models.Index(fields=["measurement_time"]),
             models.Index(fields=["device", "measurement_time"]),
             models.Index(fields=["device", "-measurement_time"]),
+            models.Index(fields=["device", "inverter_id", "-measurement_time"]),
         ]
 
     def save(self, *args, **kwargs):

@@ -259,8 +259,8 @@ class NormalizedReading:
     leakage_current: Optional[Decimal] = None
     efficiency: Optional[Decimal] = None
     device_status: Optional[str] = None
-    # Modbus slave address behind a gateway; None for direct MQTT publishers.
-    inverter_id: Optional[int] = None
+    # Modbus slave address behind a gateway; 0 for direct MQTT publishers.
+    inverter_id: int = 0
     queued_offline: bool = False
     metrics: Dict[str, Any] = field(default_factory=dict)
 
@@ -532,7 +532,9 @@ def normalize_reading(device_id: str, cleaned: Dict[str, Any]) -> NormalizedRead
         leakage_current=_dec(cleaned.get("I_LEAK"), 3),
         efficiency=_dec(efficiency),
         device_status=cleaned.get("DEVICE_STATUS"),
-        inverter_id=cleaned.get("INVERTER_ID"),
+        # 0, not None: inverter_id is part of the reading's unique key and the
+        # column is non-nullable. A device with no Modbus bus behind it sits at 0.
+        inverter_id=cleaned.get("INVERTER_ID") or 0,
         queued_offline=bool(cleaned.get("queued_offline", False)),
         metrics=cleaned.get("EXTRA") or {},
     )
@@ -586,7 +588,7 @@ def build_reading_defaults(normalized: NormalizedReading) -> Dict[str, Any]:
         "leakage_current": normalized.leakage_current,
         "efficiency": normalized.efficiency,
         "device_status": normalized.device_status,
-        "inverter_id": normalized.inverter_id,
+        "inverter_id": normalized.inverter_id or 0,
         "metrics": normalized.metrics,
         "queued_offline": normalized.queued_offline,
     }

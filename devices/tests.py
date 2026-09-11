@@ -483,20 +483,24 @@ class InverterIdTests(TestCase):
         n = normalize_reading("KB-1", validate_message({"VG": 231.0, "inverter_id": "12"}))
         self.assertEqual(n.inverter_id, 12)
 
-    def test_absent_stays_none_for_direct_mqtt_devices(self):
+    def test_absent_is_zero_for_direct_mqtt_devices(self):
+        # 0 rather than None: inverter_id is part of the reading's unique key
+        # (device, inverter_id, timestamp), and a nullable column there would
+        # stop Postgres deduplicating these devices at all.
         n = normalize_reading("KB-1", validate_message({"VG": 231.0}))
-        self.assertIsNone(n.inverter_id)
+        self.assertEqual(n.inverter_id, 0)
 
     def test_out_of_range_address_is_dropped_not_stored(self):
-        # Modbus addresses only 1-247. Storing 0 or 999 would put a value in the
-        # column that can never match a real unit on the bus.
+        # Modbus addresses are 1-247, so a bad one collapses to the 0 sentinel.
+        # 0 can never match a real unit on the bus, which is the property this
+        # test has always been protecting.
         for bad in (0, 248, 999, -1, "abc", None, True):
             n = normalize_reading("KB-1", validate_message({"VG": 231.0, "inverter_id": bad}))
-            self.assertIsNone(n.inverter_id, bad)
+            self.assertEqual(n.inverter_id, 0, bad)
 
     def test_bad_address_does_not_lose_the_reading(self):
         n = normalize_reading("KB-1", validate_message({"VG": 231.0, "IG": 4.0, "inverter_id": 0}))
-        self.assertIsNone(n.inverter_id)
+        self.assertEqual(n.inverter_id, 0)
         self.assertEqual(n.voltage, Decimal("231.00"))
 
     def test_not_duplicated_into_metrics(self):

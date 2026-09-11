@@ -148,8 +148,9 @@ class DeviceAggregateSerializer(serializers.ModelSerializer):
     class Meta:
         model = DeviceAggregate
         fields = [
-            "id", "device", "serial_number", "measurement_time", "energy_generated",
-            "avg_power", "data_points_count", "created_at", "updated_at",
+            "id", "device", "serial_number", "inverter_id", "measurement_time",
+            "energy_generated", "avg_power", "data_points_count",
+            "created_at", "updated_at",
         ]
         read_only_fields = ["id", "avg_power", "data_points_count", "created_at", "updated_at"]
 

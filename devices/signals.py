@@ -23,10 +23,17 @@ from .models import DeviceAggregate, DeviceReading
 logger = logging.getLogger(__name__)
 
 
-def recompute_aggregate(device, hour_start):
-    """Rebuild one device's hourly aggregate from its readings."""
+def recompute_aggregate(device, hour_start, inverter_id=0):
+    """Rebuild one hourly aggregate from its readings.
+
+    Scoped to a single inverter. A gateway carries many slaves on one Device row,
+    and averaging them together would report the mean of 32 unrelated machines as
+    if it were one — so each slave gets its own hourly row. `inverter_id=0` is the
+    device that publishes directly, with no Modbus bus behind it.
+    """
     hour_readings = DeviceReading.objects.filter(
         device=device,
+        inverter_id=inverter_id,
         timestamp__gte=hour_start,
         timestamp__lt=hour_start + timezone.timedelta(hours=1),
     )
@@ -40,6 +47,7 @@ def recompute_aggregate(device, hour_start):
 
     aggregate, created = DeviceAggregate.objects.update_or_create(
         device=device,
+        inverter_id=inverter_id,
         measurement_time=hour_start,
         defaults={
             "energy_generated": energy_kwh,
@@ -49,9 +57,10 @@ def recompute_aggregate(device, hour_start):
     )
 
     logger.info(
-        "%s aggregate | device=%s hour=%s energy=%s kWh points=%s avg_power=%.2fW",
+        "%s aggregate | device=%s inverter=%s hour=%s energy=%s kWh points=%s avg_power=%.2fW",
         "Created" if created else "Updated",
         device.serial_number,
+        inverter_id or "-",
         hour_start.strftime("%Y-%m-%d %H:%M"),
         energy_kwh,
         data_count,
@@ -73,7 +82,7 @@ def update_device_aggregate(sender, instance, created, **kwargs):
 
     try:
         hour_start = instance.timestamp.replace(minute=0, second=0, microsecond=0)
-        recompute_aggregate(instance.device, hour_start)
+        recompute_aggregate(instance.device, hour_start, instance.inverter_id)
     except Exception:
         # An aggregate failure must never roll back the reading itself — the raw
         # data is the source of truth and the hour can always be recomputed.

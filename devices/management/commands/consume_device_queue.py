@@ -126,8 +126,16 @@ class Command(BaseCommand):
                     normalized = normalize_reading(device_id, cleaned)
                     obj, is_estimated = build_reading_instance(device, normalized)
                     objs.append(obj)
+                    # Keyed by inverter as well as hour: one gateway's slaves
+                    # each own a separate hourly row, so recomputing only
+                    # (device, hour) would rebuild one slave and leave the
+                    # other 31 stale.
                     hour_touches.add(
-                        (device.pk, obj.timestamp.replace(minute=0, second=0, microsecond=0))
+                        (
+                            device.pk,
+                            obj.inverter_id,
+                            obj.timestamp.replace(minute=0, second=0, microsecond=0),
+                        )
                     )
                     device_touch[device.pk] = {
                         "last_ingest_at": timezone.now(),
@@ -140,14 +148,36 @@ class Command(BaseCommand):
                     logger.exception("Failed to process queued point | device_id=%s", device_id)
 
         if objs:
+            # Collapse duplicates WITHIN the batch before upserting. Postgres
+            # refuses an ON CONFLICT insert that proposes the same key twice in
+            # one statement ("cannot affect row a second time"), and that kills
+            # the whole batch — not just the duplicate. A QoS-1 redelivery or a
+            # device resending its buffer makes this routine, so the last value
+            # for each key wins, matching the update_conflicts behaviour that
+            # would have applied had they arrived in separate batches.
+            deduped = {}
+            for o in objs:
+                deduped[(o.device_id, o.inverter_id, o.timestamp)] = o
+            if len(deduped) != len(objs):
+                logger.info(
+                    "Collapsed %s duplicate reading(s) within batch",
+                    len(objs) - len(deduped),
+                )
+            objs = list(deduped.values())
+
             with transaction.atomic():
                 # update_conflicts makes a backlog replay or a QoS-1 redelivery
                 # overwrite the existing row rather than raising on the
-                # (device, timestamp) unique key.
+                # (device, inverter_id, timestamp) unique key.
+                #
+                # unique_fields MUST match that constraint exactly — Postgres
+                # resolves ON CONFLICT against a real unique index, so omitting
+                # inverter_id here fails the whole batch with "no unique or
+                # exclusion constraint matching the ON CONFLICT specification".
                 DeviceReading.objects.bulk_create(
                     objs,
                     update_conflicts=True,
-                    unique_fields=["device", "timestamp"],
+                    unique_fields=["device", "inverter_id", "timestamp"],
                     update_fields=UPSERT_FIELDS,
                 )
                 for device_pk, touch in device_touch.items():
@@ -155,13 +185,16 @@ class Command(BaseCommand):
 
             # bulk_create does not fire post_save, so aggregates are recomputed
             # here — once per affected hour instead of once per reading.
-            for device_pk, hour_start in hour_touches:
+            for device_pk, inverter_id, hour_start in hour_touches:
                 try:
-                    recompute_aggregate(Device.objects.get(pk=device_pk), hour_start)
+                    recompute_aggregate(
+                        Device.objects.get(pk=device_pk), hour_start, inverter_id
+                    )
                 except Exception:
                     logger.exception(
-                        "Failed to recompute aggregate | device_pk=%s hour=%s",
+                        "Failed to recompute aggregate | device_pk=%s inverter=%s hour=%s",
                         device_pk,
+                        inverter_id,
                         hour_start,
                     )
 

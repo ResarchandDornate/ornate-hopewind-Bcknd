@@ -677,7 +677,8 @@ class DeviceReadingViewSet(viewsets.ModelViewSet):
         "queued_offline": ["exact"],
         "timestamp": ["gte", "lte"],
         # Isolate one inverter on a shared RS485 bus, e.g. ?inverter_id=3.
-        "inverter_id": ["exact", "isnull"],
+        # ?inverter_id=3 for one slave; ?inverter_id=0 for a direct publisher.
+        "inverter_id": ["exact"],
     }
     # `id` is monotonic with ARRIVAL order, so ?ordering=-id returns the
     # most-recently-RECEIVED readings regardless of reading time — that is how
@@ -699,7 +700,9 @@ class DeviceAggregateViewSet(viewsets.ReadOnlyModelViewSet):
     # hourly rows in one shot, which the fixed 100-row page silently truncated.
     pagination_class = ReadingsPagination
     filter_backends = [DjangoFilterBackend, OrderingFilter]
-    filterset_fields = ["device"]
+    # inverter_id lets the UI chart one slave behind a gateway rather than an
+    # average across the whole bus.
+    filterset_fields = ["device", "inverter_id"]
     ordering_fields = ["measurement_time"]
     ordering = ["measurement_time"]  # chronological, matching chart usage
 
