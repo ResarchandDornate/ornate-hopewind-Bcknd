@@ -138,6 +138,39 @@ class Device(BaseModel):
         help_text="Exclude from list/dashboard views without deleting any data",
     )
 
+    # --- Gateway link state (schema v2 status topic + Last Will) ---------
+    # Separate from reading freshness ON PURPOSE. "Is the datalogger powered on
+    # and connected?" and "is telemetry flowing?" are different questions, and
+    # answering the first with the second is why a logger that was plainly
+    # switched on still read Offline: is_online only ever looked at the newest
+    # reading, so a gateway that was connected but between polls — or connected
+    # and not publishing at all — was indistinguishable from one unplugged.
+    #
+    # The broker already knows the truth. The v2 gateway status topic is
+    # retained AND registered as the MQTT Last Will, so "online" arrives on
+    # connect and "offline" is published by the broker itself the moment the
+    # TCP session dies.
+    link_state = models.CharField(
+        max_length=16, blank=True, default="",
+        help_text="online / offline, from the gateway status topic and Last Will.",
+    )
+    # When the state last CHANGED (for "offline since 14:03"), as opposed to
+    # when we last received a status message at all. Both are needed: the first
+    # is what an operator reads, the second is how we know the claim is fresh.
+    link_state_since = models.DateTimeField(null=True, blank=True)
+    link_reported_at = models.DateTimeField(null=True, blank=True)
+    # Configured poll interval (intv_s). Staleness is 3x this rather than a
+    # fixed 15 minutes — a logger polling every 60s and one polling every 15min
+    # cannot share one window without either false alarms or blind spots.
+    poll_interval_s = models.PositiveIntegerField(null=True, blank=True)
+    units_configured = models.PositiveSmallIntegerField(null=True, blank=True)
+    units_answering = models.PositiveSmallIntegerField(null=True, blank=True)
+    link_path = models.CharField(
+        max_length=16, blank=True, default="",
+        help_text="Ethernet / WiFi / GSM / none, as reported by the gateway.",
+    )
+    firmware_reported = models.CharField(max_length=32, blank=True, default="")
+
     # --- Ingest tracking (drives live_status) ---------------------------
     # Updated on EVERY message stored for this device, so status answers
     # "what did we last receive" rather than being inferred from per-row
@@ -177,12 +210,99 @@ class Device(BaseModel):
         return latest.timestamp if latest else None
 
     @property
-    def is_online(self):
-        last_seen = self.last_seen_at
-        if not last_seen:
+    def stale_after_seconds(self):
+        """How long without data before this device counts as stale.
+
+        3x the gateway's own configured poll interval when it told us one (the
+        v2 contract's rule), otherwise the fixed global window.
+
+        Floored at DEVICE_MIN_ONLINE_WINDOW_SECONDS. The contract's 3x rule is
+        written for per-unit alerting, where reacting in 90s is the point; a
+        dashboard badge on that timer flaps Offline on a single dropped publish
+        or one slow Modbus sweep. The floor keeps the badge steady without
+        blunting the 3x rule for the slow loggers it was written for.
+        """
+        window = getattr(settings, "DEVICE_ONLINE_WINDOW_MINUTES", 15) * 60
+        if self.poll_interval_s:
+            window = self.poll_interval_s * 3
+        return max(window, getattr(settings, "DEVICE_MIN_ONLINE_WINDOW_SECONDS", 300))
+
+    def _will_is_contradicted_by_data(self):
+        """Has telemetry arrived since the gateway was declared dead?
+
+        Data arriving is the strongest evidence a device is alive — stronger
+        than any status message, because it cannot be retained or replayed
+        stale. So a Last Will only stands while nothing has been heard since.
+
+        Without this, a gateway whose will fires on a brief network drop and
+        then reconnects and resumes publishing — without republishing its
+        status topic, which the contract does not require it to do — would read
+        Offline forever while streaming perfectly good data.
+        """
+        if not self.last_ingest_at:
             return False
-        window = getattr(settings, "DEVICE_ONLINE_WINDOW_MINUTES", 15)
-        return last_seen >= timezone.now() - timedelta(minutes=window)
+        if not self.link_reported_at:
+            return True
+        return self.last_ingest_at > self.link_reported_at
+
+    def _link_claim_is_credible(self):
+        """Should a retained "online" status still be believed?
+
+        The status topic is retained, so the broker replays the gateway's last
+        claim forever. Normally the Last Will overwrites it the moment the
+        session drops — but a will can be lost (an unclean broker restart, a
+        session that never registered one), and a stale retained "online" that
+        is trusted unconditionally means a dead site shows green indefinitely.
+        That fails in the dangerous direction: a missed outage is worse than a
+        late one.
+
+        So the claim is honoured generously but not forever — long enough to
+        cover a gateway that is connected and simply quiet, short of letting a
+        silent site pass for healthy all day.
+        """
+        multiplier = getattr(settings, "DEVICE_LINK_TRUST_MULTIPLIER", 20)
+        # The freshest evidence of life, whichever kind it is. Anchoring on
+        # telemetry alone would keep a gateway Offline right after it
+        # reconnected and announced itself but before its first poll landed —
+        # the exact moment an operator is watching the screen.
+        anchor = max(
+            (t for t in (self.last_ingest_at, self.link_reported_at) if t is not None),
+            default=None,
+        )
+        if anchor is None:
+            return True
+        return anchor >= timezone.now() - timedelta(
+            seconds=self.stale_after_seconds * multiplier
+        )
+
+    @property
+    def is_online(self):
+        """Is the datalogger up?
+
+        A gateway that reported its link state is believed: it is connected
+        until the broker's Last Will says otherwise. That is what makes a
+        powered-on logger show Online between polls, instead of dropping off
+        every time it goes quiet for longer than the window.
+
+        Devices that never report a link state (legacy v1 firmware) fall back
+        to reading freshness, which is all we can know about them.
+
+        That fallback measures ARRIVAL time, not the timestamp inside the
+        reading. "Are we hearing from it?" is a question about our clock; the
+        device's clock only dates the measurement. Judging it by the payload
+        timestamp meant a logger whose RTC was unsynced or sat in local time
+        read Offline while its data was landing in the database in real time —
+        and it disagreed with live_status, which already used arrival time, so
+        the same device could report status "live" and is_online false.
+        """
+        if self.link_state == "offline" and not self._will_is_contradicted_by_data():
+            return False
+        if self.link_state == "online" and self._link_claim_is_credible():
+            return True
+        heard_from = self.last_ingest_at or self.last_seen_at
+        if not heard_from:
+            return False
+        return heard_from >= timezone.now() - timedelta(seconds=self.stale_after_seconds)
 
     @property
     def live_status(self):
@@ -195,8 +315,13 @@ class Device(BaseModel):
                        reading times cannot be trusted.
           offline    - nothing received within the window.
         """
-        window = getattr(settings, "DEVICE_ONLINE_WINDOW_MINUTES", 15)
-        cutoff = timezone.now() - timedelta(minutes=window)
+        # A Last Will beats any inference from timestamps — the broker observed
+        # the session drop. It does NOT beat telemetry that arrived after it:
+        # the device evidently came back, whether or not it said so.
+        if self.link_state == "offline" and not self._will_is_contradicted_by_data():
+            return "offline"
+
+        cutoff = timezone.now() - timedelta(seconds=self.stale_after_seconds)
 
         last = self.last_ingest_at
         if last is None:
@@ -206,6 +331,10 @@ class Device(BaseModel):
             return "live" if (latest and latest.timestamp >= cutoff) else "offline"
 
         if last < cutoff:
+            # Connected but not sending is a different fault from disconnected,
+            # and conflating them sends an engineer to check the wrong thing.
+            if self.link_state == "online" and self._link_claim_is_credible():
+                return "stale"
             return "offline"
         if self.last_ingest_was_quarantined:
             return "unsynced"
@@ -324,13 +453,21 @@ class DeviceReading(models.Model):
     )
     timestamp = models.DateTimeField(db_index=True)
 
+    # NULLABLE on purpose — schema v2 Rule 1: "an absent key is NOT zero".
+    # A missing key means that Modbus block failed to read; a key present with
+    # 0 is a real zero reading. These three were NOT NULL, so a failed read was
+    # silently stored as 0 V / 0 A / 0 W — a 211 kW inverter recorded as dead,
+    # with no error and no log line, quietly corrupting every availability and
+    # PR report built on top of it. Do not restore a default here.
     voltage = models.DecimalField(
-        max_digits=10, decimal_places=2, validators=[MinValueValidator(0.0)]
+        max_digits=10, decimal_places=2, validators=[MinValueValidator(0.0)],
+        null=True, blank=True,
     )
     current = models.DecimalField(
-        max_digits=10, decimal_places=2, validators=[MinValueValidator(0.0)]
+        max_digits=10, decimal_places=2, validators=[MinValueValidator(0.0)],
+        null=True, blank=True,
     )
-    power = models.DecimalField(max_digits=12, decimal_places=2)
+    power = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     dc_voltage = models.DecimalField(
         max_digits=10,
         decimal_places=2,
@@ -616,3 +753,59 @@ class DeviceAggregate(models.Model):
     def __str__(self):
         device_name = self.device.name if self.device else "Unknown"
         return f"{device_name} - {self.measurement_time}: {self.energy_generated} kWh"
+
+
+class InverterUnit(models.Model):
+    """One Modbus slave behind a gateway, as reported by the retained
+    `ornate/<site>/<gw>/inv/<unit>/status` topic (schema v2).
+
+    This exists because telemetry alone cannot be fully interpreted. `spm`
+    (strings per MPPT) is what attaches a voltage to each entry of `sc[]` — the
+    inverter has no per-string voltage register, so strings paralleled onto one
+    tracker share its voltage. `tz_off` is the offset baked into `tup`/`tdn` by
+    whoever set the inverter clock at commissioning; without subtracting it every
+    startup and shutdown time on the plant is out by that offset.
+
+    Neither value is ever guessed. Telemetry that arrives before the retained
+    status has been processed keeps its string currents and leaves the voltages
+    unknown, which is the contract's explicit instruction.
+    """
+
+    device = models.ForeignKey(
+        Device, on_delete=models.CASCADE, related_name="units", db_index=True,
+        help_text="The gateway this unit sits behind.",
+    )
+    unit_id = models.PositiveSmallIntegerField(
+        db_index=True,
+        validators=[MinValueValidator(1), MaxValueValidator(247)],
+        help_text="Modbus slave address, 1-247.",
+    )
+    site_id = models.CharField(max_length=64, blank=True, default="")
+
+    state = models.CharField(max_length=16, blank=True, default="")
+    state_reason = models.CharField(max_length=32, blank=True, default="")
+    state_since = models.DateTimeField(null=True, blank=True)
+
+    serial_number = models.CharField(max_length=64, blank=True, default="")
+    rated_kw = models.PositiveIntegerField(null=True, blank=True)
+    rated_v = models.PositiveIntegerField(null=True, blank=True)
+    n_mppt = models.PositiveSmallIntegerField(null=True, blank=True)
+    n_str = models.PositiveSmallIntegerField(null=True, blank=True)
+    spm = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        help_text="Strings per MPPT. Required to resolve sc[i]'s voltage: mv[i // spm].",
+    )
+    tz_off = models.IntegerField(
+        default=0,
+        help_text="Seconds baked into tup/tdn at commissioning. Subtract before storing.",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = (("device", "unit_id"),)
+        ordering = ["device", "unit_id"]
+        verbose_name = "Inverter Unit"
+        verbose_name_plural = "Inverter Units"
+
+    def __str__(self):
+        return f"{self.device.serial_number}/unit{self.unit_id} ({self.state or 'unknown'})"

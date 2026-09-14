@@ -31,6 +31,10 @@ class DeviceSerializer(serializers.ModelSerializer):
     status = serializers.CharField(source="live_status", read_only=True)
     is_online = serializers.BooleanField(read_only=True)
     last_seen = serializers.DateTimeField(source="last_seen_at", read_only=True)
+    # When we last HEARD from the device, as opposed to the timestamp the
+    # device wrote into the payload. The two differ whenever a logger's clock
+    # is unsynced, and the first is what "online" actually means.
+    last_heard_at = serializers.DateTimeField(source="last_ingest_at", read_only=True)
 
     class Meta:
         model = Device
@@ -39,6 +43,8 @@ class DeviceSerializer(serializers.ModelSerializer):
             "model", "description", "serial_number", "firmware_version", "capacity",
             "installation_date", "address", "city", "state", "country", "latitude",
             "longitude", "is_hidden", "status", "is_online", "last_seen",
+            "last_heard_at", "link_state", "link_state_since", "link_path",
+            "poll_interval_s", "units_configured", "units_answering",
             "created_at", "updated_at",
         ]
         read_only_fields = ["id", "user", "created_at", "updated_at"]

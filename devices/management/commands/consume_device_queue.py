@@ -25,11 +25,20 @@ from django.utils import timezone
 from devices.models import Device, DeviceReading
 from devices.queue_client import ack, ensure_consumer_group, read_batch
 from devices.services import (
+    V2_GW_STATUS_TOPIC,
+    V2_INV_STATUS_TOPIC,
+    apply_gw_status,
+    apply_inv_status,
     build_reading_instance,
     extract_device_id,
     get_or_create_device,
+    is_v2_payload,
+    mark_gateway_offline,
     normalize_reading,
+    parse_gw_status,
     should_save_message,
+    unit_spm,
+    v2_to_internal,
     validate_message,
 )
 from devices.signals import recompute_aggregate
@@ -94,6 +103,33 @@ class Command(BaseCommand):
             topic = fields.get("topic", "")
             payload = fields.get("payload", "")
 
+            # The GSM Last Will is the ONE non-JSON body in schema v2: it is
+            # embedded in an AT command string literal, which cannot contain a
+            # double quote, so it arrives flat as
+            # "v=2;state=offline;gw=<serial>". Handle it before json.loads, or
+            # a dead gateway is silently discarded as "unparseable".
+            if V2_GW_STATUS_TOPIC.match(topic) and not payload.lstrip().startswith("{"):
+                flat = parse_gw_status(payload) or {}
+                gw_serial = V2_GW_STATUS_TOPIC.match(topic).group(2)
+                # An EMPTY body on a retained topic is MQTT's "forget the
+                # retained value", not a death notice. Only act on a body that
+                # actually declares the gateway offline — otherwise clearing a
+                # retained status would mark a healthy site down.
+                if flat.get("state") != "offline":
+                    logger.warning(
+                        "Ignoring non-will body on gateway status topic | gw=%s raw=%r",
+                        gw_serial, payload[:80],
+                    )
+                    continue
+                try:
+                    mark_gateway_offline(get_or_create_device(gw_serial))
+                except Exception:
+                    logger.exception("Failed to mark gateway offline | topic=%s", topic)
+                logger.warning(
+                    "Gateway last will raw=%r (gw=%s)", payload[:80], flat.get("gw", "?")
+                )
+                continue
+
             try:
                 data = json.loads(payload)
             except json.JSONDecodeError:
@@ -101,6 +137,46 @@ class Command(BaseCommand):
                 continue
 
             if not should_save_message(data):
+                continue
+
+            # ── Schema v2 status topics ──────────────────────────────────
+            # Routed on the TOPIC, never on payload shape. These carry no
+            # telemetry: the inverter one holds spm/tz_off (without which
+            # string voltages cannot be resolved at all), the gateway one is
+            # also the Last Will.
+            m = V2_INV_STATUS_TOPIC.match(topic)
+            if m:
+                site_id, gw_serial, unit_id = m.group(1), m.group(2), int(m.group(3))
+                try:
+                    apply_inv_status(get_or_create_device(gw_serial), site_id,
+                                     unit_id, data if isinstance(data, dict) else {})
+                except Exception:
+                    logger.exception("Failed to apply inverter status | topic=%s", topic)
+                continue
+
+            m = V2_GW_STATUS_TOPIC.match(topic)
+            if m:
+                site_id, gw_serial = m.group(1), m.group(2)
+                doc = data if isinstance(data, dict) else {}
+                state = doc.get("state")
+                logger.info(
+                    "Gateway status | site=%s gw=%s state=%s units=%s online=%s path=%s",
+                    site_id, gw_serial, state,
+                    doc.get("units"), doc.get("online"), doc.get("path"),
+                )
+                try:
+                    device = get_or_create_device(gw_serial)
+                    if state == "offline":
+                        # One connection means one will — the broker cannot fan
+                        # this out, so every unit behind this gateway goes stale
+                        # at once.
+                        mark_gateway_offline(device)
+                    # Persist intv_s/units/online/path/fw_ver regardless of
+                    # state: this is what makes a connected-but-quiet logger
+                    # read Online instead of being judged on reading age alone.
+                    apply_gw_status(device, doc)
+                except Exception:
+                    logger.exception("Failed to apply gateway status | topic=%s", topic)
                 continue
 
             # A device may batch several readings into one message.
@@ -122,6 +198,12 @@ class Command(BaseCommand):
                     logger.warning("Skipping non-object entry | device_id=%s", device_id)
                     continue
                 try:
+                    # Schema v2 speaks a different vocabulary (p/ti/gc/ed vs
+                    # power/temp/grid_connected/E_today) and carries positional
+                    # string arrays. Translate first; v1 payloads pass straight
+                    # through untouched.
+                    if is_v2_payload(point):
+                        point = v2_to_internal(point, spm=unit_spm(device, point.get("id")))
                     cleaned = validate_message(point)
                     normalized = normalize_reading(device_id, cleaned)
                     obj, is_estimated = build_reading_instance(device, normalized)

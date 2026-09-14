@@ -177,6 +177,12 @@ MQTT_TOPICS = [
 DEVICE_TIMEZONE = os.getenv("DEVICE_TIMEZONE", "Asia/Kolkata")
 # A device counts as "online" if a live reading arrived within this many minutes.
 DEVICE_ONLINE_WINDOW_MINUTES = int(os.getenv("DEVICE_ONLINE_WINDOW_MINUTES", 15))
+# Fallback window for devices that never report a poll interval. A v2 gateway
+# reporting intv_s overrides it with the contract's 3x rule instead.
+DEVICE_MIN_ONLINE_WINDOW_SECONDS = int(os.getenv("DEVICE_MIN_ONLINE_WINDOW_SECONDS", 300))
+# How many staleness windows a retained "online" claim is believed for once the
+# data stops. Guards against a Last Will that never fired.
+DEVICE_LINK_TRUST_MULTIPLIER = int(os.getenv("DEVICE_LINK_TRUST_MULTIPLIER", 20))
 
 # Logging: console everywhere + a rotating file for the ingestion paths.
 LOGS_DIR = BASE_DIR / "logs"

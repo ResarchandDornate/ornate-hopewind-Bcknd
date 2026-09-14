@@ -68,8 +68,13 @@ class NormalizationTests(TestCase):
         self.assertEqual(normalized.metrics.get("rssi"), -60)
 
     def test_bad_numeric_does_not_lose_the_reading(self):
+        # The bad field becomes None, NOT 0.00 — schema v2 Rule 1, an
+        # unparseable value is a failed read, not a real zero reading. The
+        # point of the test is that the rest of the reading survives, which
+        # is what the IG assertion below checks.
         normalized = normalize_reading("KB-001", validate_message({"VG": "abc", "IG": 5}))
-        self.assertEqual(normalized.voltage, Decimal("0.00"))
+        self.assertIsNone(normalized.voltage)
+        self.assertEqual(normalized.current, Decimal("5.00"))
 
     def test_backlog_detected_by_key_presence(self):
         normalized = normalize_reading(

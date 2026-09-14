@@ -31,7 +31,39 @@ logger = logging.getLogger(__name__)
 TOPIC_PATTERNS = [
     re.compile(r"(?:^|/)device/([^/]+)/data(?:/|$)"),
     re.compile(r"(?:^|/)Ongridrooftop/([^/]+)/(?:data|heartbeat)/pub(?:/|$)", re.IGNORECASE),
+    # Schema v2: ornate/<site>/<gw_serial>/inv/<unit>/data. Identity is in the
+    # TOPIC, not the payload — the gateway serial is the device, the unit is the
+    # Modbus slave behind it (captured separately by V2_DATA_TOPIC below).
+    re.compile(r"^ornate/[^/]+/([^/]+)/inv/\d+/data$"),
 ]
+
+# ── Schema v2 (UnityESS datalogger firmware v1.4+) ───────────────────────────
+# One inverter per message; three topic shapes. Routing is by TOPIC and never
+# by payload shape — per the contract, "a topic you cannot parse is a schema
+# change you have not deployed for: log it and drop it, never guess".
+V2_DATA_TOPIC = re.compile(r"^ornate/([^/]+)/([^/]+)/inv/(\d+)/data$")
+V2_INV_STATUS_TOPIC = re.compile(r"^ornate/([^/]+)/([^/]+)/inv/(\d+)/status$")
+V2_GW_STATUS_TOPIC = re.compile(r"^ornate/([^/]+)/([^/]+)/status$")
+
+# v2 key -> the key validate_message() already understands. Only renames live
+# here; units already match (p/q/pdc are W/var/W in v2, same as this backend).
+#
+# Deliberately NOT mapped, because they need real handling rather than a rename:
+#   sc/mv/mp  positional arrays — see v2_to_internal()
+#   fw/aw     raw fault words   — see v2_to_internal()
+#   ts        epoch int, not a datetime string
+#   ef        fraction 0..1, scaled to percent in normalize_reading()
+#   tup/tdn   carry a commissioning offset; need tz_off from the status topic
+V2_KEY_MAP = {
+    "uab": "Uab", "ubc": "Ubc", "uca": "Uca",
+    "ia": "Ia", "ib": "Ib", "ic": "Ic",
+    "p": "power", "q": "reactive_power", "pf": "PF", "f": "F",
+    "ti": "internal_temperature", "gc": "grid_connected",
+    "ed": "today_energy_kwh", "et": "total_energy_kwh",
+    "hd": "today_runtime_hours", "ht": "total_runtime_hours",
+    "co2": "co2_kg", "pdc": "total_dc_power", "ef": "efficiency",
+    "id": "inverter_id", "qo": "queued_offline",
+}
 
 # Kept for callers that import it by name.
 TOPIC_REGEX = TOPIC_PATTERNS[0]
@@ -81,6 +113,183 @@ KNOWN_PAYLOAD_KEYS = {
 PV_STRING_KEY = re.compile(r"^pv(\d{1,2})_(v|i|p)$", re.IGNORECASE)
 # MPPT channels use MPPT1_V / MPPT1_P (no current register on this protocol).
 MPPT_KEY = re.compile(r"^mppt(\d{1,2})_(v|p)$", re.IGNORECASE)
+
+
+def is_v2_payload(data: Any) -> bool:
+    """v2 messages are always a single object carrying {"v": 2}."""
+    return isinstance(data, dict) and data.get("v") == 2
+
+
+def v2_to_internal(doc: Dict[str, Any], spm: Optional[int] = None) -> Dict[str, Any]:
+    """Translate one schema-v2 telemetry body into this backend's key names.
+
+    Three rules from the contract are load-bearing here:
+
+      1. ABSENT IS NOT ZERO. Every lookup is a plain membership test — no
+         `.get(k, 0)` anywhere. A key the device did not send stays absent, so
+         it lands as NULL rather than a fabricated reading.
+      2. null INSIDE AN ARRAY PRESERVES POSITION. sc[i] is always string i+1.
+         Filtering nulls would attribute string 18's current to string 17
+         permanently, and the numbers would still look plausible.
+      3. UNKNOWN KEYS ARE IGNORED, not rejected — additive firmware changes do
+         not bump "v", so an unknown key must never fail the message.
+
+    `spm` (strings per MPPT) comes from the retained inverter-status topic and
+    is what attaches a voltage to each string. Without it the currents are
+    still valid and are kept; only their voltages stay unknown. Never guess it.
+    """
+    out: Dict[str, Any] = {}
+
+    for v2_key, internal_key in V2_KEY_MAP.items():
+        if v2_key in doc:                      # rule 1: presence, not truthiness
+            out[internal_key] = doc[v2_key]
+
+    # ts: epoch SECONDS (int), not the "YYYY-MM-DD HH:MM:SS" string v1 sent.
+    # Absent means the device clock was unsynced — leave it absent so the
+    # caller stamps arrival time and flags it estimated.
+    if doc.get("ts") is not None:
+        out["timestamp"] = datetime.fromtimestamp(doc["ts"], tz=ZoneInfo("UTC"))
+
+    # fw[] = fault words 1-8, aw[] = alarm words 3-7. hw_fault is no longer
+    # sent by the firmware because it is derivable: any non-zero fault word.
+    # Alarms are warnings and deliberately do NOT set it.
+    fw = doc.get("fw")
+    if fw is not None:
+        out["fault_words"] = {f"w{i + 1}": w for i, w in enumerate(fw)}
+        out["hw_fault"] = 1 if any(fw) else 0
+        out["active_faults"] = decode_fault_words(fw, FAULT_BITS, base=1)
+    aw = doc.get("aw")
+    if aw is not None:
+        out["active_alarms"] = decode_fault_words(aw, ALARM_BITS, base=3)
+    if doc.get("hf") is not None:              # backlog records carry the flag only
+        out["hw_fault"] = doc["hf"]
+
+    # MPPT: mv[] voltages and mp[] powers, positional and same length.
+    mv, mp = doc.get("mv"), doc.get("mp")
+    if mv is not None:
+        out["mppt"] = [
+            {
+                "index": i + 1,
+                "voltage": v,
+                "power": mp[i] if mp is not None and i < len(mp) else None,
+            }
+            for i, v in enumerate(mv)
+        ]
+
+    # Strings: sc[] currents only — this inverter has NO per-string voltage
+    # register. Strings paralleled onto one tracker share its voltage, which is
+    # why spm is required to resolve it.
+    sc = doc.get("sc")
+    if sc is not None:
+        strings = []
+        for i, current in enumerate(sc):       # rule 2: index never shifts
+            voltage = None
+            if spm and mv:
+                tracker = i // spm
+                if tracker < len(mv):
+                    voltage = mv[tracker]
+            power = (voltage * current) if (voltage is not None and current is not None) else None
+            strings.append(
+                {"index": i + 1, "voltage": voltage, "current": current, "power": power}
+            )
+        out["strings"] = strings
+
+    # st is a state bitfield, not a string — render the set bits by name so the
+    # UI shows "Grid-connected running" rather than an opaque 8.
+    if doc.get("st") is not None:
+        out["status"] = ", ".join(decode_state_bits(doc["st"])) or str(doc["st"])
+
+    # Rule 3: anything not recognised is preserved verbatim rather than dropped,
+    # so a firmware that adds a key stays fully visible without a backend change.
+    for key, value in doc.items():
+        if key not in V2_KEY_MAP and key not in (
+            "v", "ts", "fw", "aw", "hf", "mv", "mp", "sc", "st"
+        ):
+            out.setdefault(key, value)
+
+    return out
+
+
+# Register 40379, protocol §6.1 no.71.
+STATE_BITS = {
+    0: "Standby", 1: "Standby self-test", 2: "Start grid connection",
+    3: "Grid-connected running", 4: "Alarm running", 5: "Limit power running",
+    6: "Scheduling running", 7: "Fault shutdown", 8: "Command shutdown",
+}
+
+
+def decode_state_bits(word: int) -> list:
+    return [name for bit, name in STATE_BITS.items() if word & (1 << bit)]
+
+
+def decode_fault_words(words, table, base: int) -> list:
+    """words[i] is word number (base + i); returns the set bits by name.
+
+    An undocumented bit renders as "word3.bit7 (undocumented)" rather than being
+    hidden — a bit nobody named is still information.
+    """
+    active = []
+    for i, word in enumerate(words or []):
+        if not word:
+            continue
+        wordno = base + i
+        names = table.get(wordno, {})
+        for bit in range(16):
+            if word & (1 << bit):
+                active.append(names.get(bit, f"word{wordno}.bit{bit} (undocumented)"))
+    return active
+
+
+# Protocol §6.1 fault/alarm bit names, transcribed from the contract's ingest.py.
+FAULT_BITS = {
+    1: {0: "RAM self-test failed", 1: "EEPROM defaults restored",
+        2: "EEPROM read/write failure", 3: "FPGA version mismatch",
+        5: "Internal communication fault"},
+    2: {0: "A-phase hardware overcurrent", 1: "B-phase hardware overcurrent",
+        2: "C-phase hardware overcurrent", 3: "A-phase CBC timeout",
+        4: "B-phase CBC timeout", 5: "C-phase CBC timeout",
+        6: "Busbar hardware overvoltage", 7: "Bus neutral point overvoltage"},
+    3: {0: "Uab overvoltage", 1: "Ubc overvoltage", 2: "Uca overvoltage",
+        3: "Uab undervoltage", 4: "Ubc undervoltage", 5: "Uca undervoltage",
+        8: "Grid overfrequency", 9: "Grid underfrequency",
+        11: "Anti-islanding protection", 12: "AC insulation abnormal",
+        14: "LVRT protection"},
+    4: {0: "Module A-phase software overcurrent",
+        1: "Module B-phase software overcurrent",
+        2: "Module C-phase software overcurrent", 3: "Module current imbalance",
+        4: "Filter capacitor undervoltage", 5: "Module overtemperature",
+        6: "Internal overtemperature", 7: "DC injection threshold exceeded",
+        8: "AD sampling zero drift abnormal",
+        9: "Residual current threshold exceeded continuously",
+        10: "Residual current self-test failed", 13: "Abnormal low efficiency",
+        14: "Residual current break-variable threshold exceeded"},
+    5: {0: "Inverter synchronisation overtime", 1: "Bus short circuit",
+        5: "Bus overvoltage", 6: "Bus undervoltage", 7: "Bus voltage imbalance"},
+    6: {0: "AC relay open circuit", 1: "AC relay short circuit"},
+    7: {0: "Auxiliary power fault", 2: "Bus hardware overvoltage",
+        3: "Hardware overcurrent", 4: "Unit hardware overcurrent",
+        12: "CBC timeout"},
+    8: {0: "AD sampling zero drift abnormal", 1: "RAM self-test failed",
+        2: "EEPROM defaults restored", 3: "Historical fault storage failure",
+        4: "CAN communication abnormal", 7: "Bus software overvoltage",
+        8: "Unit 1 software overcurrent", 9: "Unit 2 software overcurrent",
+        10: "Unit 3 software overcurrent", 11: "Unit 4 software overcurrent",
+        12: "Input polarity is reverse",
+        13: "Abnormal insulation of positive busbar to ground",
+        14: "Abnormal insulation of negative busbar to ground",
+        15: "Booster-side short circuit"},
+}
+
+ALARM_BITS = {
+    3: {6: "Grid abnormal", 7: "Grid voltage imbalance threshold exceeded",
+        10: "Grid phase sequence reverse", 13: "Grid voltage abnormal"},
+    4: {12: "Abnormal high efficiency"},
+    5: {2: "DC voltage detection abnormal", 8: "DC input voltage high"},
+    6: {4: "AC SPD abnormal", 5: "Internal fan abnormal",
+        6: "External fan abnormal"},
+    7: {0: "DC SPD abnormal", 6: "Booster side open circuit",
+        8: "PV string abnormal"},
+}
 
 
 def parse_pv_strings(data: Dict[str, Any]) -> list:
@@ -200,6 +409,16 @@ def parse_device_timestamp(ts: Any) -> Optional[datetime]:
     """
     if not ts or str(ts).strip().lower() == NOT_SYNCED:
         return None
+    # Schema v2 sends `ts` as UTC epoch SECONDS, not a local-time string, and
+    # v2_to_internal() has already turned it into an aware UTC datetime. Accept
+    # both rather than str()-ing a datetime and failing every strptime below.
+    if isinstance(ts, datetime):
+        return ts if ts.tzinfo else ts.replace(tzinfo=device_timezone())
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        try:
+            return datetime.fromtimestamp(ts, tz=ZoneInfo("UTC"))
+        except (OverflowError, OSError, ValueError):
+            return None
     raw = str(ts).strip()
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
         try:
@@ -215,9 +434,10 @@ class NormalizedReading:
     """Strongly-typed representation of a single device reading."""
 
     device_id: str
-    voltage: Decimal
-    current: Decimal
-    power: Decimal
+    # Optional — absent is not zero (schema v2 Rule 1).
+    voltage: Optional[Decimal]
+    current: Optional[Decimal]
+    power: Optional[Decimal]
     dc_voltage: Optional[Decimal]
     dc_current: Optional[Decimal]
     temperature: Optional[float]
@@ -336,11 +556,13 @@ def validate_message(data: Dict[str, Any]) -> Dict[str, Any]:
     """
     cleaned: Dict[str, Any] = {}
 
-    cleaned["VG"] = _as_float(_first_present(data, "VG", "V", "voltage"), 0.0)
-    cleaned["IG"] = _as_float(_first_present(data, "IG", "I", "current"), 0.0)
+    # Default None, never 0.0 — schema v2 Rule 1. `uab`/`ia` are the v2 names;
+    # VG/IG are derived by the caller when all three phases arrived.
+    cleaned["VG"] = _as_float(_first_present(data, "VG", "V", "voltage"), None)
+    cleaned["IG"] = _as_float(_first_present(data, "IG", "I", "current"), None)
     cleaned["VPV"] = _as_float(_first_present(data, "VPV"), None)
     cleaned["IPV"] = _as_float(_first_present(data, "IPV"), None)
-    cleaned["POWER"] = _as_float(_first_present(data, "POWER", "Power", "power"), 0.0)
+    cleaned["POWER"] = _as_float(_first_present(data, "POWER", "Power", "power", "p"), None)
     cleaned["TEMP"] = _as_float(_first_present(data, "temp", "TEMP", "temperature"), None)
     cleaned["HUM"] = _as_float(_first_present(data, "hum", "humidity"), None)
     cleaned["PF"] = _as_float(_first_present(data, "PF", "pf", "power_factor"), None)
@@ -448,17 +670,39 @@ def normalize_reading(device_id: str, cleaned: Dict[str, Any]) -> NormalizedRead
     Power rule: trust the device's reported power when it sends one, otherwise
     derive it as V x I.
     """
-    vg = cleaned.get("VG") or 0.0
-    ig = cleaned.get("IG") or 0.0
+    # None means "the device did not report this", and it must stay None all the
+    # way to the column (schema v2 Rule 1). `or 0.0` here would undo the nullable
+    # columns above and put a fabricated zero back on the row.
+    vg = cleaned.get("VG")
+    ig = cleaned.get("IG")
     vpv = cleaned.get("VPV")
     ipv = cleaned.get("IPV")
 
-    reported_power = cleaned.get("POWER") or 0.0
-    power = reported_power if reported_power > 0 else vg * ig
+    # v2 derives VG/IG from the three phases rather than sending them, so fall
+    # back to the mean of whatever phases arrived before giving up.
+    if vg is None:
+        phases = [cleaned.get(k) for k in ("UAB", "UBC", "UCA")]
+        present = [p for p in phases if p is not None]
+        if len(present) == 3:
+            vg = sum(present) / 3.0
+    if ig is None:
+        phases = [cleaned.get(k) for k in ("IA", "IB", "IC")]
+        present = [p for p in phases if p is not None]
+        if len(present) == 3:
+            ig = sum(present) / 3.0
+
+    reported_power = cleaned.get("POWER")
+    if reported_power is not None:
+        power = reported_power
+    elif vg is not None and ig is not None:
+        power = vg * ig          # only derivable when both actually arrived
+    else:
+        power = None             # genuinely unknown — not zero
 
     grid_connected = cleaned.get("GRID_CONNECTED")
-    if grid_connected is None:
+    if grid_connected is None and vg is not None:
         # Heuristic fallback for firmware that predates the explicit flag.
+        # Skipped entirely when vg is unknown, rather than reading None > 200.
         grid_connected = vg > 200
 
     pf = cleaned.get("PF")
@@ -466,8 +710,10 @@ def normalize_reading(device_id: str, cleaned: Dict[str, Any]) -> NormalizedRead
     # Per-reading detail is debug-level on purpose: at fleet scale this fires
     # thousands of times a minute, and an INFO-level line here would bury every
     # batch summary the worker prints.
+    # %s not %.2f — these are now legitimately None when the block failed to
+    # read, and %.2f raises TypeError on None.
     logger.debug(
-        "NORMALIZED | device=%s V=%.2f I=%.2f DC_V=%s DC_I=%s POWER=%.2f "
+        "NORMALIZED | device=%s V=%s I=%s DC_V=%s DC_I=%s POWER=%s "
         "PF=%s GRID=%s FAULTS=%s HW_FAULT=%s",
         device_id, vg, ig, vpv, ipv, power, pf, grid_connected,
         cleaned.get("FAULT_BITMASK"), cleaned.get("HW_FAULT"),
@@ -485,16 +731,21 @@ def normalize_reading(device_id: str, cleaned: Dict[str, Any]) -> NormalizedRead
         total_dc = vpv * ipv
 
     efficiency = cleaned.get("EFF")
-    if efficiency is None and total_dc and total_dc > 0:
+    if efficiency is not None and 0 < efficiency <= 1.0:
+        # v2 sends efficiency as a FRACTION (0.9812 = 98.12%), v1 sent percent.
+        # Anything at or below 1.0 is a fraction — a real inverter never runs at
+        # 1% efficiency, so the ambiguity is only theoretical.
+        efficiency = efficiency * 100.0
+    if efficiency is None and power is not None and total_dc and total_dc > 0:
         # Only ever derived from a real DC figure — computing it against a zero
         # or missing DC input would report a meaningless 0% at night.
         efficiency = min(power / total_dc * 100.0, 999.99)
 
     return NormalizedReading(
         device_id=device_id,
-        voltage=Decimal(f"{vg:.2f}"),
-        current=Decimal(f"{ig:.2f}"),
-        power=Decimal(f"{power:.2f}"),
+        voltage=Decimal(f"{vg:.2f}") if vg is not None else None,
+        current=Decimal(f"{ig:.2f}") if ig is not None else None,
+        power=Decimal(f"{power:.2f}") if power is not None else None,
         dc_voltage=Decimal(f"{vpv:.2f}") if vpv is not None else None,
         dc_current=Decimal(f"{ipv:.2f}") if ipv is not None else None,
         temperature=cleaned.get("TEMP"),
@@ -613,7 +864,35 @@ def get_or_create_device(device_id: str):
         pass
 
     User = get_user_model()
-    system_email = os.getenv("SYSTEM_USER_EMAIL", "system@krishnabox.local")
+    # Owner for devices that appear on the broker before anyone registered them.
+    #
+    # DEVICE_OWNER_EMAIL should be a REAL account. The device list is scoped
+    # `.filter(user=request.user)`, so a device parked on a synthetic system
+    # account is invisible in the dashboard even though its readings are being
+    # stored correctly — data arriving into a portal that shows nothing, which
+    # is indistinguishable from a broken ingest and wasted real debugging time.
+    # Falls back to the first active superuser, then the system placeholder.
+    system_email = os.getenv("DEVICE_OWNER_EMAIL") or os.getenv(
+        "SYSTEM_USER_EMAIL", "system@krishnabox.local"
+    )
+    owner = User.objects.filter(email__iexact=system_email, is_active=True).first()
+    if owner is None:
+        owner = User.objects.filter(is_superuser=True, is_active=True).order_by("id").first()
+    if owner is not None:
+        manufacturer, _ = Manufacturer.objects.get_or_create(
+            company_name=os.getenv("DEFAULT_MANUFACTURER", "Unknown Manufacturer")
+        )
+        device = Device.objects.create(
+            user=owner,
+            manufacturer=manufacturer,
+            name=f"Device {device_id}",
+            serial_number=device_id,
+        )
+        logger.info(
+            "Auto-provisioned device from telemetry | device_id=%s owner=%s",
+            device_id, owner.email,
+        )
+        return device
 
     system_user, created = User.objects.get_or_create(
         email=system_email,
@@ -665,3 +944,127 @@ def build_reading_instance(device, normalized: NormalizedReading):
     defaults["timestamp_is_estimated"] = is_estimated
 
     return DeviceReading(device=device, timestamp=ts, **defaults), is_estimated
+
+
+# ── Schema v2 status topics ──────────────────────────────────────────────────
+
+def unit_spm(device, unit_id) -> Optional[int]:
+    """Strings-per-MPPT for one unit, or None if its status hasn't arrived.
+
+    None is a legitimate answer and must not be substituted with a guess: the
+    contract is explicit that telemetry arriving before the retained status
+    keeps its string currents and leaves the voltages unresolved.
+    """
+    if unit_id is None:
+        return None
+    from .models import InverterUnit
+    return (
+        InverterUnit.objects.filter(device=device, unit_id=unit_id)
+        .values_list("spm", flat=True)
+        .first()
+    )
+
+
+def apply_inv_status(device, site_id: str, unit_id: int, doc: Dict[str, Any]):
+    """Upsert one unit's retained status. Carries spm and tz_off."""
+    from .models import InverterUnit
+
+    fields = {"site_id": site_id or ""}
+    for src, dst in (
+        ("state", "state"), ("reason", "state_reason"), ("sn", "serial_number"),
+        ("rated_kw", "rated_kw"), ("rated_v", "rated_v"),
+        ("n_mppt", "n_mppt"), ("n_str", "n_str"), ("spm", "spm"),
+        ("tz_off", "tz_off"),
+    ):
+        if src in doc:                        # rule 1: absent leaves it untouched
+            fields[dst] = doc[src]
+    if doc.get("since") is not None:
+        fields["state_since"] = datetime.fromtimestamp(doc["since"], tz=ZoneInfo("UTC"))
+
+    unit, created = InverterUnit.objects.update_or_create(
+        device=device, unit_id=unit_id, defaults=fields
+    )
+    logger.info(
+        "%s inverter unit | gw=%s unit=%s state=%s spm=%s tz_off=%s sn=%s",
+        "Created" if created else "Updated",
+        device.serial_number, unit_id, unit.state, unit.spm, unit.tz_off,
+        unit.serial_number or "-",
+    )
+    return unit
+
+
+def parse_gw_status(payload: str) -> Optional[Dict[str, Any]]:
+    """Gateway status / Last Will.
+
+    The GSM Last Will is the one non-JSON body in the whole schema: it is
+    embedded in an AT command string literal, which cannot contain a double
+    quote, so it arrives flat as `v=2;state=offline;gw=<serial>`. One character
+    tells the two apart.
+    """
+    text = (payload or "").lstrip()
+    if text.startswith("{"):
+        return None                            # caller parses it as JSON
+    out = {}
+    for part in text.split(";"):
+        if "=" in part:
+            key, _, value = part.partition("=")
+            out[key.strip()] = value.strip()
+    return out or None
+
+
+def apply_gw_status(device, doc: Dict[str, Any]):
+    """Record a gateway's link state from its retained status topic.
+
+    This is what lets a powered-on datalogger read Online in the UI while it is
+    between polls. Before this existed, "online" was inferred purely from the
+    newest reading, so a connected logger with a slow interval looked identical
+    to one that had been unplugged.
+    """
+    from django.utils import timezone as dj_tz
+
+    fields = {"link_reported_at": dj_tz.now()}
+    state = doc.get("state")
+    if state in ("online", "offline"):
+        # link_state_since marks the TRANSITION, so a gateway republishing
+        # "online" every interval does not keep resetting "online since".
+        if device.link_state != state:
+            fields["link_state_since"] = dj_tz.now()
+        fields["link_state"] = state
+    for src, dst in (
+        ("intv_s", "poll_interval_s"),
+        ("units", "units_configured"),
+        ("online", "units_answering"),
+        ("path", "link_path"),
+        ("fw_ver", "firmware_reported"),
+    ):
+        if src in doc and doc[src] is not None:
+            fields[dst] = doc[src]
+
+    if fields:
+        for key, value in fields.items():
+            setattr(device, key, value)
+        device.save(update_fields=list(fields.keys()))
+    return device
+
+
+def mark_gateway_offline(device):
+    """Last Will fired — the broker saw the session die.
+
+    More authoritative than any timestamp inference, so it wins over reading
+    freshness in live_status.
+    """
+    from django.utils import timezone as dj_tz
+
+    now = dj_tz.now()
+    fields = ["link_reported_at"]
+    device.link_reported_at = now
+    if device.link_state != "offline":
+        device.link_state = "offline"
+        device.link_state_since = now
+        fields += ["link_state", "link_state_since"]
+    device.save(update_fields=fields)
+    logger.warning(
+        "Gateway OFFLINE (last will) | gw=%s — every unit behind it is now stale",
+        device.serial_number,
+    )
+    return device

@@ -22,7 +22,7 @@ import paho.mqtt.client as mqtt
 from django.conf import settings
 
 from .queue_client import enqueue_message
-from .services import should_save_message
+from .services import V2_GW_STATUS_TOPIC, should_save_message
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +61,20 @@ def on_message(client, userdata, msg):
         payload = msg.payload.decode("utf-8")
     except UnicodeDecodeError:
         logger.warning("Non-UTF8 payload dropped | topic=%s", topic)
+        return
+
+    # The GSM Last Will is the one payload in schema v2 that is deliberately
+    # not JSON: it lives inside an AT command string literal, which cannot
+    # contain a double quote, so it arrives flat as
+    # "v=2;state=offline;gw=<serial>". The JSON check below would drop it here,
+    # which meant the death of a GSM gateway was discarded at the front door
+    # and the consumer's handling for it could never run. Let the consumer
+    # decide — it knows this shape.
+    if V2_GW_STATUS_TOPIC.match(topic) and not payload.lstrip().startswith("{"):
+        try:
+            enqueue_message(topic, payload)
+        except Exception:
+            logger.exception("Failed to enqueue gateway last will | topic=%s", topic)
         return
 
     # Cheap syntax check only — catches obviously-garbage payloads before they

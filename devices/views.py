@@ -233,6 +233,87 @@ class DeviceViewSet(viewsets.ModelViewSet):
         ).data
         return Response({str(row["device"]): row for row in serialized})
 
+    @action(detail=False, methods=["get"], url_path="fleet-summary")
+    def fleet_summary(self, request):
+        """Per-datalogger rollup for the device LIST, keyed by device id.
+
+        latest_telemetry/ returns the newest reading for a device, which on a
+        gateway is whichever of its inverters reported last — so the fleet table
+        was showing one 201 kW inverter as the whole 1.65 MW site, and its
+        temperature as the site temperature. This gives the list the same
+        sum-vs-average treatment site-summary/ already gives the detail page.
+
+        Power is SUMMED across units; temperature and voltage are AVERAGED.
+        Energy comes from each unit's latest row, never summed across history —
+        `et` is a cumulative counter, so adding every row would multiply it by
+        the reading count.
+        """
+        device_ids = list(
+            Device.objects.filter(user=request.user, is_hidden=False).values_list("id", flat=True)
+        )
+        if not device_ids:
+            return Response({})
+
+        # One row per (device, inverter) with that unit's newest reading time.
+        # .order_by() clears DeviceReading.Meta.ordering, which would otherwise
+        # be appended to the GROUP BY and split each unit across its readings.
+        pairs = (
+            DeviceReading.objects.filter(device_id__in=device_ids)
+            .order_by()
+            .values("device_id", "inverter_id")
+            .annotate(latest=Max("timestamp"))
+        )
+        pairs = list(pairs)
+        if not pairs:
+            return Response({})
+
+        match = Q()
+        for p in pairs:
+            match |= Q(
+                device_id=p["device_id"],
+                inverter_id=p["inverter_id"],
+                timestamp=p["latest"],
+            )
+        rows = DeviceReading.objects.filter(match)
+
+        window = timezone.now() - timedelta(
+            minutes=getattr(settings, "DEVICE_ONLINE_WINDOW_MINUTES", 15)
+        )
+
+        acc = {}
+        for r in rows:
+            d = acc.setdefault(
+                r.device_id,
+                {"unit_count": 0, "units_online": 0, "units_faulted": 0,
+                 "power": None, "today_energy_kwh": None,
+                 "_temp": [], "_volt": [], "last_seen": None},
+            )
+            d["unit_count"] += 1
+            if r.timestamp >= window and not r.queued_offline:
+                d["units_online"] += 1
+            if _is_faulted(r):
+                d["units_faulted"] += 1
+            if r.power is not None:
+                d["power"] = (d["power"] or 0) + r.power
+            if r.today_energy_kwh is not None:
+                d["today_energy_kwh"] = (d["today_energy_kwh"] or 0) + r.today_energy_kwh
+            if r.internal_temperature is not None:
+                d["_temp"].append(r.internal_temperature)
+            elif r.temperature is not None:
+                d["_temp"].append(r.temperature)
+            if r.voltage is not None:
+                d["_volt"].append(float(r.voltage))
+            if d["last_seen"] is None or r.timestamp > d["last_seen"]:
+                d["last_seen"] = r.timestamp
+
+        out = {}
+        for device_id, d in acc.items():
+            temps, volts = d.pop("_temp"), d.pop("_volt")
+            d["temperature"] = (sum(temps) / len(temps)) if temps else None
+            d["voltage"] = (sum(volts) / len(volts)) if volts else None
+            out[str(device_id)] = d
+        return Response(out)
+
     @action(detail=False, methods=["get"])
     def overview(self, request):
         """Everything the dashboard's KPI row needs, in one request.
@@ -568,6 +649,182 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 "live": live,
                 "history": history,
                 "history_truncated": len(history) >= limit,
+            }
+        )
+
+    @action(detail=True, methods=["get"])
+    def units(self, request, pk=None):
+        """Every inverter behind one datalogger, with its latest reading.
+
+        A datalogger is a gateway, not a single machine: one carries up to 247
+        Modbus slaves and the portal was showing whichever reported last as if
+        it were the whole site. This is the list the UI's per-logger dropdown
+        expands into, and each row drills through to that unit alone via
+        ?device=<pk>&inverter_id=<n> on the readings endpoint.
+
+        Units come from two places, unioned: those announced on the retained
+        inverter-status topic (InverterUnit, which also carries spm/tz_off/
+        nameplate), and any that have actually sent telemetry. A unit that
+        reports without ever announcing itself still appears — it is producing
+        data, so hiding it until a status message arrives would be worse.
+        """
+        device = self.get_object()
+
+        units = {
+            u.unit_id: {
+                "unit_id": u.unit_id,
+                "state": u.state or None,
+                "state_reason": u.state_reason or None,
+                "serial_number": u.serial_number or None,
+                "rated_kw": u.rated_kw,
+                "rated_v": u.rated_v,
+                "n_mppt": u.n_mppt,
+                "n_str": u.n_str,
+                "spm": u.spm,
+                "tz_off": u.tz_off,
+                "configured": True,
+            }
+            for u in device.units.all()
+        }
+
+        # .order_by() FIRST: DeviceReading.Meta.ordering is ["-timestamp"], and
+        # Django appends ordering columns to the SELECT — so .distinct() would
+        # be distinct over (inverter_id, timestamp) and return one entry per
+        # READING rather than per unit. Clearing the ordering is what makes this
+        # a real DISTINCT on inverter_id.
+        reporting = (
+            DeviceReading.objects.filter(device=device)
+            .order_by()
+            .values_list("inverter_id", flat=True)
+            .distinct()
+        )
+        for unit_id in reporting:
+            units.setdefault(unit_id, {"unit_id": unit_id, "configured": False})
+
+        window = timezone.now() - timedelta(
+            minutes=getattr(settings, "DEVICE_ONLINE_WINDOW_MINUTES", 15)
+        )
+        for unit_id, row in units.items():
+            latest = (
+                DeviceReading.objects.filter(device=device, inverter_id=unit_id)
+                .order_by("-timestamp")
+                .first()
+            )
+            row["reading_count"] = DeviceReading.objects.filter(
+                device=device, inverter_id=unit_id
+            ).count()
+            if latest is None:
+                row.update(latest=None, is_online=False)
+                continue
+            row["is_online"] = (
+                latest.timestamp >= window and not latest.queued_offline
+            )
+            row["latest"] = {
+                "timestamp": latest.timestamp,
+                "voltage": latest.voltage,
+                "current": latest.current,
+                "power": latest.power,
+                "grid_frequency": latest.grid_frequency,
+                "power_factor": latest.power_factor,
+                "efficiency": latest.efficiency,
+                "internal_temperature": latest.internal_temperature,
+                "total_dc_power": latest.total_dc_power,
+                "today_energy_kwh": latest.today_energy_kwh,
+                "total_energy_kwh": latest.total_energy_kwh,
+                "device_status": latest.device_status,
+                "grid_connected": latest.grid_connected,
+                "hw_fault": latest.hw_fault,
+                "active_faults": latest.active_faults,
+                "active_alarms": latest.active_alarms,
+                "queued_offline": latest.queued_offline,
+            }
+
+        ordered = [units[k] for k in sorted(units)]
+        return Response(
+            {
+                "device": device.pk,
+                "serial_number": device.serial_number,
+                "unit_count": len(ordered),
+                "units_online": sum(1 for u in ordered if u.get("is_online")),
+                "units": ordered,
+            }
+        )
+
+    @action(detail=True, methods=["get"], url_path="site-summary")
+    def site_summary(self, request, pk=None):
+        """Whole-site totals for one datalogger — the overview card.
+
+        Power and DC power are SUMMED across units (a site's output is the sum
+        of its inverters), while voltage, frequency and temperature are
+        AVERAGED — summing 8 inverters' grid voltage would report 6.4 kV on an
+        800 V site. Energy counters are summed from each unit's latest reading
+        rather than across history, because `et` is a cumulative counter and
+        adding every row would multiply it by the number of readings.
+        """
+        device = self.get_object()
+        window = timezone.now() - timedelta(
+            minutes=getattr(settings, "DEVICE_ONLINE_WINDOW_MINUTES", 15)
+        )
+
+        # .order_by() before .distinct() — see the note in units() above.
+        unit_ids = list(
+            DeviceReading.objects.filter(device=device)
+            .order_by()
+            .values_list("inverter_id", flat=True)
+            .distinct()
+        )
+
+        latest_rows, online = [], 0
+        for unit_id in unit_ids:
+            latest = (
+                DeviceReading.objects.filter(device=device, inverter_id=unit_id)
+                .order_by("-timestamp")
+                .first()
+            )
+            if latest is None:
+                continue
+            latest_rows.append(latest)
+            if latest.timestamp >= window and not latest.queued_offline:
+                online += 1
+
+        def _sum(attr):
+            vals = [getattr(r, attr) for r in latest_rows if getattr(r, attr) is not None]
+            return sum(vals) if vals else None
+
+        def _avg(attr):
+            vals = [getattr(r, attr) for r in latest_rows if getattr(r, attr) is not None]
+            return (sum(vals) / len(vals)) if vals else None
+
+        faults, alarms = [], []
+        for r in latest_rows:
+            for f in (r.active_faults or []):
+                faults.append({"unit_id": r.inverter_id, "fault": f})
+            for a in (r.active_alarms or []):
+                alarms.append({"unit_id": r.inverter_id, "alarm": a})
+
+        return Response(
+            {
+                "device": device.pk,
+                "serial_number": device.serial_number,
+                "unit_count": len(unit_ids),
+                "units_online": online,
+                "units_faulted": sum(1 for r in latest_rows if r.hw_fault),
+                # Summed — site output
+                "power": _sum("power"),
+                "total_dc_power": _sum("total_dc_power"),
+                "reactive_power": _sum("reactive_power"),
+                "today_energy_kwh": _sum("today_energy_kwh"),
+                "total_energy_kwh": _sum("total_energy_kwh"),
+                # Averaged — summing these would be meaningless
+                "voltage": _avg("voltage"),
+                "current": _avg("current"),
+                "grid_frequency": _avg("grid_frequency"),
+                "power_factor": _avg("power_factor"),
+                "efficiency": _avg("efficiency"),
+                "internal_temperature": _avg("internal_temperature"),
+                "last_seen": max((r.timestamp for r in latest_rows), default=None),
+                "active_faults": faults,
+                "active_alarms": alarms,
             }
         )
 
