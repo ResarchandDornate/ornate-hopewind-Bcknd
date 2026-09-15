@@ -393,17 +393,30 @@ class DeviceViewSet(viewsets.ModelViewSet):
     def generation(self, request):
         """Time-bucketed power series for the dashboard chart.
 
-        `?range=` picks the window (1h/24h/7d/30d, per apply_time_filters) and
-        the bucket size follows from it, so the chart gets a sane number of
-        points rather than every raw reading over a month. `?device=` narrows to
-        one device; otherwise this is the fleet total.
+        `?range=` picks the window (1h/24h/7d/30d) and the bucket size follows
+        from it. `?device=` narrows to one datalogger; otherwise this is the
+        fleet total. `?inverter_id=` isolates one unit behind a gateway.
 
-        Short windows read raw readings (average power per bucket); windows of a
-        day or more read the hourly aggregates, which is the whole reason those
-        aggregates exist.
+        TWO THINGS HERE ARE EASY TO GET WRONG.
+
+        1. POWER ACROSS UNITS IS A SUM, NOT AN AVERAGE. A datalogger fronts up
+           to 32 inverters, so a bucket holds one row per unit per sample. A
+           flat Avg("power") reported 236 kW for a site producing 1893 kW -
+           exactly one inverter's worth, and plausible enough to go unnoticed.
+           The rollup is therefore two-level: average each UNIT's samples
+           within the bucket (two 30s readings describe the same machine, so
+           averaging them is right), then SUM those per-unit values across
+           units and devices.
+
+        2. RESOLUTION IS ABOUT THE SHAPE OF THE CURVE. A 24h window on hourly
+           rollups draws 24 points, so an hour of real behaviour - a cloud
+           passing, an inverter tripping and recovering - is a straight line
+           between two dots. Raw readings are kept for everything up to a day,
+           which at a 30s cadence is per-minute detail.
         """
         range_param = (request.query_params.get("range") or "24h").strip().lower()
         device_id = request.query_params.get("device")
+        inverter_id = request.query_params.get("inverter_id")
 
         match = re.fullmatch(r"(\d+)([hdwmy])", range_param)
         if not match:
@@ -419,29 +432,52 @@ class DeviceViewSet(viewsets.ModelViewSet):
             window = timedelta(days=amount * {"d": 1, "w": 7, "m": 30, "y": 365}[unit])
 
         start = timezone.now() - window
-        # Under ~6 hours the hourly rollups are too coarse to show anything, so
-        # bucket raw readings instead.
-        use_readings = window <= timedelta(hours=6)
 
-        if use_readings:
+        def rollup(rows, energy_key=None):
+            """Sum per-unit values into one series point per bucket.
+
+            `rows` arrives grouped by (bucket, device, inverter) so each row
+            describes ONE machine. Summing them per bucket is what turns eight
+            inverters into a site total instead of an eight-way average.
+            """
+            by_bucket = {}
+            for row in rows:
+                slot = by_bucket.setdefault(
+                    row["bucket"], {"power": 0.0, "energy": 0.0, "units": 0, "samples": 0}
+                )
+                slot["power"] += float(row["power"] or 0)
+                if energy_key:
+                    slot["energy"] += float(row[energy_key] or 0)
+                slot["units"] += 1
+                slot["samples"] += row.get("samples") or 0
+            return by_bucket
+
+        # Up to a full day, plot raw readings at minute resolution - this is the
+        # detail between the hourly dots.
+        if window <= timedelta(days=1):
             qs = DeviceReading.objects.filter(
                 device__user=request.user, device__is_hidden=False, timestamp__gte=start
             )
             if device_id:
                 qs = qs.filter(device_id=device_id)
-            buckets = (
+            if inverter_id:
+                qs = qs.filter(inverter_id=inverter_id)
+
+            rows = (
                 qs.annotate(bucket=TruncMinute("timestamp"))
-                .values("bucket")
+                .values("bucket", "device_id", "inverter_id")
                 .annotate(power=Avg("power"), samples=Count("id"))
-                .order_by("bucket")
+                .order_by()
             )
+            by_bucket = rollup(rows)
             points = [
                 {
-                    "time": row["bucket"],
-                    "power_w": float(row["power"] or 0),
-                    "samples": row["samples"],
+                    "time": bucket,
+                    "power_w": slot["power"],
+                    "units": slot["units"],
+                    "samples": slot["samples"],
                 }
-                for row in buckets
+                for bucket, slot in sorted(by_bucket.items())
             ]
             return Response({"range": range_param, "bucket": "minute", "points": points})
 
@@ -450,23 +486,29 @@ class DeviceViewSet(viewsets.ModelViewSet):
         )
         if device_id:
             qs = qs.filter(device_id=device_id)
+        if inverter_id:
+            qs = qs.filter(inverter_id=inverter_id)
 
         # Beyond a couple of days, hourly points make an unreadable chart.
         by_day = window > timedelta(days=2)
         truncate = TruncDay if by_day else TruncHour
-        buckets = (
+        rows = (
             qs.annotate(bucket=truncate("measurement_time"))
-            .values("bucket")
-            .annotate(energy=Sum("energy_generated"), power=Avg("avg_power"))
-            .order_by("bucket")
+            .values("bucket", "device_id", "inverter_id")
+            # Avg over the bucket's hours for power (a rate), Sum for energy (an
+            # amount). Using Sum for power would multiply a site by its hours.
+            .annotate(power=Avg("avg_power"), energy=Sum("energy_generated"))
+            .order_by()
         )
+        by_bucket = rollup(rows, energy_key="energy")
         points = [
             {
-                "time": row["bucket"],
-                "energy_kwh": float(row["energy"] or 0),
-                "power_w": float(row["power"] or 0),
+                "time": bucket,
+                "energy_kwh": slot["energy"],
+                "power_w": slot["power"],
+                "units": slot["units"],
             }
-            for row in buckets
+            for bucket, slot in sorted(by_bucket.items())
         ]
         return Response(
             {"range": range_param, "bucket": "day" if by_day else "hour", "points": points}

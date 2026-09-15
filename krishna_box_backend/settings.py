@@ -263,14 +263,35 @@ REST_FRAMEWORK = {
     "DEFAULT_FILTER_BACKENDS": [
         "django_filters.rest_framework.DjangoFilterBackend",
     ],
-    "DEFAULT_THROTTLE_CLASSES": [
-        "rest_framework.throttling.AnonRateThrottle",
-        "rest_framework.throttling.UserRateThrottle",
-    ],
-    "DEFAULT_THROTTLE_RATES": {
-        "anon": "100/hour",
-        "user": "1000/hour",
-    },
+    # Throttling is OFF. The portal's own polling exceeded the old 1000/hour
+    # user rate on a single open dashboard tab (six timers, four of them on a
+    # 15s interval ~ 1050 req/h), so the limit fired against the operator
+    # watching the site rather than against any abuse. A monitoring UI that
+    # locks itself out for the rest of the hour is worse than no limit.
+    #
+    # The counter also lived in LocMemCache, which is per-process and in-memory:
+    # it reset on every restart and would have been counted separately by each
+    # worker, so the effective ceiling was never really 1000 anyway.
+    #
+    # If a limit is wanted again, scope it (DEFAULT_THROTTLE_CLASSES with a
+    # ScopedRateThrottle on the auth views) and back it with Redis rather than
+    # putting a global cap in front of the dashboard.
+
+    # Set THROTTLE_USER_RATE / THROTTLE_ANON_RATE to re-enable, e.g. "5000/hour".
+    **(
+        {
+            "DEFAULT_THROTTLE_CLASSES": [
+                "rest_framework.throttling.AnonRateThrottle",
+                "rest_framework.throttling.UserRateThrottle",
+            ],
+            "DEFAULT_THROTTLE_RATES": {
+                "anon": os.getenv("THROTTLE_ANON_RATE"),
+                "user": os.getenv("THROTTLE_USER_RATE"),
+            },
+        }
+        if os.getenv("THROTTLE_USER_RATE") or os.getenv("THROTTLE_ANON_RATE")
+        else {}
+    ),
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 100,
 }
