@@ -173,6 +173,15 @@ MQTT_USE_TLS = None if _mqtt_tls is None else _mqtt_tls.lower() in ("true", "1",
 MQTT_TOPICS = [
     t.strip() for t in os.getenv("MQTT_TOPICS", "device/+/data").split(",") if t.strip()
 ]
+# Remote inverter commands are published straight to the broker the loggers
+# subscribe to (HiveMQ Cloud), NOT via the local bridge: that bridge imports all
+# of ornate/#, so exporting through it would loop commands back in. Unset host
+# = commands disabled (the endpoint returns 503).
+CMD_MQTT_HOST = os.getenv("CMD_MQTT_HOST", "")
+CMD_MQTT_PORT = int(os.getenv("CMD_MQTT_PORT", 8883))
+CMD_MQTT_USERNAME = os.getenv("CMD_MQTT_USERNAME") or None
+CMD_MQTT_PASSWORD = os.getenv("CMD_MQTT_PASSWORD") or None
+CMD_PUBLISH_TIMEOUT_S = float(os.getenv("CMD_PUBLISH_TIMEOUT_S", 10))
 # Timezone the devices stamp their readings in (firmware contract).
 DEVICE_TIMEZONE = os.getenv("DEVICE_TIMEZONE", "Asia/Kolkata")
 # A device counts as "online" if a live reading arrived within this many minutes.

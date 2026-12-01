@@ -46,3 +46,24 @@ class ActivationAdmin(admin.ModelAdmin):
     list_filter = ["activation_time", "user"]
     search_fields = ["device__name", "device__serial_number"]
     date_hierarchy = "activation_time"
+
+
+from .models import InverterCommand  # noqa: E402
+
+
+@admin.register(InverterCommand)
+class InverterCommandAdmin(admin.ModelAdmin):
+    """Audit log: viewable, never editable or deletable from the admin."""
+
+    list_display = ["created_at", "device", "unit_id", "cmd", "status", "msgid", "requested_by"]
+    list_filter = ["cmd", "status"]
+    search_fields = ["msgid", "device__serial_number"]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

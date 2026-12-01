@@ -809,3 +809,52 @@ class InverterUnit(models.Model):
 
     def __str__(self):
         return f"{self.device.serial_number}/unit{self.unit_id} ({self.state or 'unknown'})"
+
+
+class InverterCommand(models.Model):
+    """One remote start/shutdown/reset sent to an inverter behind a gateway.
+
+    Append-only audit log: a row is created before the publish and only ever
+    updated with the publish outcome and the logger's cmd/response. Nothing
+    deletes these — PROTECT on the device keeps the history with it.
+
+    A logger "success" means the Modbus write was acknowledged, NOT that the
+    inverter reached the state; telemetry is the proof.
+    """
+
+    START, SHUTDOWN, RESET = "start", "shutdown", "reset"
+    CMD_CHOICES = [(START, "Start"), (SHUTDOWN, "Shutdown"), (RESET, "Reset")]
+
+    PENDING = "pending"              # row written, publish not attempted yet
+    SENT = "sent"                    # broker accepted the publish (QoS 1 PUBACK)
+    PUBLISH_FAILED = "publish_failed"
+    SUCCESS = "success"              # logger reported the Modbus write acked
+    FAILED = "failed"                # logger reported failure / rejection
+    STATUS_CHOICES = [
+        (PENDING, "Pending"), (SENT, "Sent"), (PUBLISH_FAILED, "Publish failed"),
+        (SUCCESS, "Success"), (FAILED, "Failed"),
+    ]
+
+    device = models.ForeignKey(Device, on_delete=models.PROTECT, related_name="commands")
+    unit_id = models.PositiveSmallIntegerField(
+        validators=[MinValueValidator(1), MaxValueValidator(247)]
+    )
+    site_id = models.CharField(max_length=64, default="default")
+    cmd = models.CharField(max_length=16, choices=CMD_CHOICES)
+    msgid = models.CharField(max_length=64, unique=True)
+    topic = models.CharField(max_length=255)
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="inverter_commands"
+    )
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=PENDING, db_index=True)
+    publish_error = models.TextField(blank=True, default="")
+    response = models.JSONField(null=True, blank=True)
+    responded_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["device", "unit_id", "-created_at"])]
+
+    def __str__(self):
+        return f"{self.device.serial_number}/unit{self.unit_id} {self.cmd} {self.msgid} ({self.status})"

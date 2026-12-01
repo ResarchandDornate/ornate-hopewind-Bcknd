@@ -106,3 +106,87 @@ class MnreQueueIngestTests(TestCase):
         reading = DeviceReading.objects.get(device=device)
         self.assertEqual(reading.inverter_id, 1)
         self.assertEqual(reading.power, Decimal("6500.00"))
+
+
+class MnreVariantTests(TestCase):
+    def test_single_phase_is_keys_and_unsynced_clock(self):
+        doc = {"schema": "mnre-draft-annexure-2", "TIMESTAMP": None, "DATE": None,
+               "IS-3-0---POW": 2.0, "IS-3-0---LKWH": 10.5, "IS-3-0---FT5": 1,
+               "IS-3-0---FT1": None}
+        (point,) = mnre_to_internal(doc)
+        n = _normalized(point)
+        self.assertEqual(n.inverter_id, 3)
+        self.assertEqual(n.power, Decimal("2000.00"))
+        self.assertIsNone(n.timestamp)          # stored under arrival time, flagged
+        self.assertTrue(n.hw_fault)
+        self.assertEqual(n.active_faults, ["FT5=1"])
+
+
+class InverterCommandTests(TestCase):
+    PUB = "devices.commands._publish"
+
+    def setUp(self):
+        from rest_framework.test import APIClient
+
+        User = get_user_model()
+        self.staff = User.objects.create_user(email="ops@example.com", password="x", is_staff=True)
+        self.plain = User.objects.create_user(email="user@example.com", password="x")
+        self.device = Device.objects.create(user=self.staff, serial_number="OSL-DL-A4C1387F", name="GW")
+        DeviceReading.objects.create(device=self.device, inverter_id=1,
+                                     timestamp=datetime(2026, 12, 1, 5, 0, tzinfo=ZoneInfo("UTC")))
+        self.client = APIClient()
+        self.client.force_authenticate(self.staff)
+        self.url = f"/api/devices/devices/{self.device.pk}/units/1/command/"
+
+    def _settings(self):
+        return override_settings(CMD_MQTT_HOST="broker.test")
+
+    def test_staff_command_publishes_non_retained_with_fresh_msgid(self):
+        with self._settings(), mock.patch(self.PUB) as pub:
+            r1 = self.client.post(self.url, {"cmd": "start", "confirm": True}, format="json")
+            r2 = self.client.post(self.url, {"cmd": "start", "confirm": True}, format="json")
+        self.assertEqual(r1.status_code, 202, r1.content)
+        self.assertEqual(r1.data["status"], "sent")
+        topic, body = pub.call_args_list[0].args
+        self.assertEqual(topic, "ornate/default/OSL-DL-A4C1387F/inv/1/cmd")
+        self.assertEqual(body["cmd"], "start")
+        self.assertEqual(body["unit"], 1)
+        self.assertNotEqual(r1.data["msgid"], r2.data["msgid"])
+
+    def test_guards(self):
+        with self._settings(), mock.patch(self.PUB) as pub:
+            self.assertEqual(self.client.post(self.url, {"cmd": "start"}, format="json").status_code, 400)
+            self.assertEqual(self.client.post(self.url, {"cmd": "boom", "confirm": True}, format="json").status_code, 400)
+            bad_unit = self.url.replace("/units/1/", "/units/9/")
+            self.assertEqual(self.client.post(bad_unit, {"cmd": "start", "confirm": True}, format="json").status_code, 404)
+            self.client.force_authenticate(self.plain)
+            self.assertEqual(self.client.post(self.url, {"cmd": "start", "confirm": True}, format="json").status_code, 403)
+        pub.assert_not_called()
+        self.client.force_authenticate(self.staff)
+        r = self.client.post(self.url, {"cmd": "start", "confirm": True}, format="json")
+        self.assertEqual(r.status_code, 503)              # not configured
+
+    def test_publish_failure_is_logged_and_502(self):
+        with self._settings(), mock.patch(self.PUB, side_effect=TimeoutError("no puback")):
+            r = self.client.post(self.url, {"cmd": "shutdown", "confirm": True}, format="json")
+        self.assertEqual(r.status_code, 502)
+        self.assertEqual(r.data["status"], "publish_failed")
+        self.assertIn("no puback", r.data["publish_error"])
+
+    def test_response_and_echo_via_queue(self):
+        with self._settings(), mock.patch(self.PUB):
+            msgid = self.client.post(self.url, {"cmd": "start", "confirm": True}, format="json").data["msgid"]
+        base = "ornate/default/OSL-DL-A4C1387F/inv/1/cmd"
+        reply = {"v": 2, "msgid": msgid, "unit": 1, "cmd": "start", "status": "success",
+                 "success": True, "modbus_ack": True, "ts": 1796100000}
+        cmd = Command()
+        cmd.channel_layer = None
+        with mock.patch("devices.management.commands.consume_device_queue.ack"):
+            cmd._process_batch([
+                ("1-0", {"topic": base, "payload": json.dumps({"cmd": "start", "unit": 1, "msgid": msgid})}),
+                ("1-1", {"topic": base + "/response", "payload": json.dumps(reply)}),
+            ])
+        self.assertEqual(DeviceReading.objects.filter(device=self.device).count(), 1)  # echo not stored
+        history = self.client.get(f"/api/devices/devices/{self.device.pk}/commands/").data["results"]
+        self.assertEqual(history[0]["status"], "success")
+        self.assertEqual(history[0]["response"]["modbus_ack"], True)

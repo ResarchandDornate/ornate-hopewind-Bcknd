@@ -146,6 +146,23 @@ def apply_time_filters(qs, query_params, field="timestamp"):
     return qs
 
 
+def _command_dict(command):
+    return {
+        "id": command.id,
+        "device": command.device_id,
+        "unit_id": command.unit_id,
+        "cmd": command.cmd,
+        "msgid": command.msgid,
+        "topic": command.topic,
+        "status": command.status,
+        "publish_error": command.publish_error or None,
+        "response": command.response,
+        "responded_at": command.responded_at,
+        "created_at": command.created_at,
+        "requested_by": getattr(command.requested_by, "email", None),
+    }
+
+
 class ReadingsPagination(PageNumberPagination):
     """Client-tunable page size for the history feeds.
 
@@ -791,6 +808,65 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 "units": ordered,
             }
         )
+
+    @action(detail=True, methods=["post"], url_path=r"units/(?P<unit_id>\d+)/command")
+    def command(self, request, pk=None, unit_id=None):
+        """Send start / shutdown / reset to one inverter behind this gateway.
+
+        POST {"cmd": "start"|"shutdown"|"reset", "confirm": true}
+
+        Staff only, and only on a device the caller owns (get_object() is
+        scoped). `confirm` must be literally true so a stray or replayed
+        request body cannot operate plant equipment. 202 on publish, 502 if the
+        broker refused it — either way the attempt is logged permanently.
+        """
+        from .commands import ALLOWED_COMMANDS, CommandsDisabled, send_command
+        from .models import InverterUnit
+
+        if not (request.user.is_staff or request.user.is_superuser):
+            return Response({"detail": "Only staff can send inverter commands."},
+                            status=status.HTTP_403_FORBIDDEN)
+        device = self.get_object()
+        unit_id = int(unit_id)
+        cmd = str(request.data.get("cmd", "")).lower()
+        if cmd not in ALLOWED_COMMANDS:
+            return Response({"detail": f"cmd must be one of {sorted(ALLOWED_COMMANDS)}."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if request.data.get("confirm") is not True:
+            return Response({"detail": 'Set "confirm": true to send a command.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        unit = InverterUnit.objects.filter(device=device, unit_id=unit_id).first()
+        if unit is None and not DeviceReading.objects.filter(
+            device=device, inverter_id=unit_id
+        ).exists():
+            return Response({"detail": f"Unit {unit_id} has never reported on this gateway."},
+                            status=status.HTTP_404_NOT_FOUND)
+
+        try:
+            command = send_command(device, unit_id, cmd, request.user,
+                                   site_id=(unit.site_id if unit and unit.site_id else "default"))
+        except CommandsDisabled:
+            return Response({"detail": "Remote commands are not configured on this server."},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        body = _command_dict(command)
+        code = (status.HTTP_502_BAD_GATEWAY if command.status == command.PUBLISH_FAILED
+                else status.HTTP_202_ACCEPTED)
+        return Response(body, status=code)
+
+    @action(detail=True, methods=["get"])
+    def commands(self, request, pk=None):
+        """Command history for this gateway, newest first. ?unit_id=&limit= (max 200)."""
+        device = self.get_object()
+        qs = device.commands.select_related("requested_by")
+        if request.query_params.get("unit_id", "").isdigit():
+            qs = qs.filter(unit_id=int(request.query_params["unit_id"]))
+        try:
+            limit = max(1, min(int(request.query_params.get("limit", 50)), 200))
+        except ValueError:
+            limit = 50
+        return Response({"results": [_command_dict(c) for c in qs[:limit]]})
 
     @action(detail=True, methods=["get"], url_path="site-summary")
     def site_summary(self, request, pk=None):

@@ -216,11 +216,12 @@ def v2_to_internal(doc: Dict[str, Any], spm: Optional[int] = None) -> Dict[str, 
 # ── MNRE draft annexure-2 (SunSpec datalogger, OSL-DL-* gateways) ────────────
 # Topic: ornate/<site>/<gw_serial>/mnre/data. Payload is one flat object: an
 # envelope (TIMESTAMP, IMEI, backlog, ...) plus one block of keys per inverter,
-# named IG-<inverter>-<sub>---<FIELD>, e.g. "IG-1-0---POW". Units are MNRE's:
+# named IG-<inverter>-<sub>---<FIELD>, e.g. "IG-1-0---POW" (three-phase), or
+# IS-<inverter>-... for single-phase SunSpec models. Units are MNRE's:
 # kW / kVA / kvar / kWh, so power-type fields are scaled to W here to match
 # every other column in this backend.
 MNRE_DATA_TOPIC = re.compile(r"^ornate/([^/]+)/([^/]+)/mnre/data$")
-MNRE_KEY = re.compile(r"^IG-(\d+)-(\d+)-+([A-Za-z0-9_]+)$")
+MNRE_KEY = re.compile(r"^I[GS]-(\d+)-(\d+)-+([A-Za-z0-9_]+)$")
 MNRE_DC_KEY = re.compile(r"^DC(V|I|KW)(\d{1,2})$")
 MNRE_FAULT_KEY = re.compile(r"^FT(\d{1,2})$")
 

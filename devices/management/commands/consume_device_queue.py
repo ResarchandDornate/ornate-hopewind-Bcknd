@@ -22,6 +22,7 @@ from django.core.management.base import BaseCommand
 from django.db import transaction
 from django.utils import timezone
 
+from devices.commands import CMD_RESPONSE_TOPIC, CMD_TOPIC, apply_command_response
 from devices.models import Device, DeviceReading
 from devices.queue_client import ack, ensure_consumer_group, read_batch
 from devices.services import (
@@ -139,6 +140,22 @@ class Command(BaseCommand):
                 continue
 
             if not should_save_message(data):
+                continue
+
+            # ── Remote-command traffic ───────────────────────────────────
+            # Our own published commands come back in through the ornate/#
+            # bridge — they are not telemetry, so skip them. The logger's
+            # reply is matched to its audit row by msgid.
+            if CMD_TOPIC.match(topic):
+                continue
+            m = CMD_RESPONSE_TOPIC.match(topic)
+            if m:
+                try:
+                    apply_command_response(
+                        m.group(2), int(m.group(3)), data if isinstance(data, dict) else {}
+                    )
+                except Exception:
+                    logger.exception("Failed to apply command response | topic=%s", topic)
                 continue
 
             # ── Schema v2 status topics ──────────────────────────────────
