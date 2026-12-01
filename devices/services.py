@@ -35,6 +35,9 @@ TOPIC_PATTERNS = [
     # TOPIC, not the payload — the gateway serial is the device, the unit is the
     # Modbus slave behind it (captured separately by V2_DATA_TOPIC below).
     re.compile(r"^ornate/[^/]+/([^/]+)/inv/\d+/data$"),
+    # MNRE draft annexure-2: ornate/<site>/<gw_serial>/mnre/data. One message
+    # carries every inverter behind the gateway as IG-<n>-... key blocks.
+    re.compile(r"^ornate/[^/]+/([^/]+)/mnre/data$"),
 ]
 
 # ── Schema v2 (UnityESS datalogger firmware v1.4+) ───────────────────────────
@@ -208,6 +211,119 @@ def v2_to_internal(doc: Dict[str, Any], spm: Optional[int] = None) -> Dict[str, 
             out.setdefault(key, value)
 
     return out
+
+
+# ── MNRE draft annexure-2 (SunSpec datalogger, OSL-DL-* gateways) ────────────
+# Topic: ornate/<site>/<gw_serial>/mnre/data. Payload is one flat object: an
+# envelope (TIMESTAMP, IMEI, backlog, ...) plus one block of keys per inverter,
+# named IG-<inverter>-<sub>---<FIELD>, e.g. "IG-1-0---POW". Units are MNRE's:
+# kW / kVA / kvar / kWh, so power-type fields are scaled to W here to match
+# every other column in this backend.
+MNRE_DATA_TOPIC = re.compile(r"^ornate/([^/]+)/([^/]+)/mnre/data$")
+MNRE_KEY = re.compile(r"^IG-(\d+)-(\d+)-+([A-Za-z0-9_]+)$")
+MNRE_DC_KEY = re.compile(r"^DC(V|I|KW)(\d{1,2})$")
+MNRE_FAULT_KEY = re.compile(r"^FT(\d{1,2})$")
+
+# MNRE field -> (internal key, multiplier). Only plain renames/rescales.
+MNRE_FIELD_MAP = {
+    "RPHV": ("Ua", 1), "YPHV": ("Ub", 1), "BPHV": ("Uc", 1),
+    "RPHI": ("Ia", 1), "YPHI": ("Ib", 1), "BPHI": ("Ic", 1),
+    "POW": ("power", 1000),             # kW  -> W
+    "APOW": ("apparent_power", 1000),   # kVA -> VA
+    "RPOW": ("reactive_power", 1000),   # kvar -> var
+    "FREQ": ("F", 1), "PF": ("PF", 1),
+    "TEMP": ("internal_temperature", 1),
+    "TKWH": ("today_energy_kwh", 1),
+    "LKWH": ("total_energy_kwh", 1),
+}
+
+
+def is_mnre_payload(topic: str, data: Any) -> bool:
+    """Route on the topic; also accept the self-declared schema on any topic,
+    so a gateway published to a slightly different path is still parsed
+    rather than stored as an empty reading."""
+    if MNRE_DATA_TOPIC.match(topic or ""):
+        return True
+    return isinstance(data, dict) and str(data.get("schema", "")).lower().startswith("mnre")
+
+
+def mnre_to_internal(doc: Dict[str, Any]) -> list:
+    """Split one MNRE annexure-2 message into one internal point per inverter.
+
+    Same rules as v2: a null or missing value stays absent (never zero), and
+    anything not mapped is kept in metrics rather than dropped.
+    """
+    envelope: Dict[str, Any] = {}
+    blocks: Dict[int, Dict[str, Any]] = {}
+    for key, value in doc.items():
+        m = MNRE_KEY.match(str(key))
+        if m:
+            blocks.setdefault(int(m.group(1)), {})[m.group(3).upper()] = value
+        else:
+            envelope[key] = value
+
+    points = []
+    for inverter, fields in sorted(blocks.items()):
+        out: Dict[str, Any] = {}
+        dc: Dict[int, Dict[str, Any]] = {}
+        faults: Dict[str, Any] = {}
+        extra: Dict[str, Any] = {}
+
+        for name, value in fields.items():
+            if name in MNRE_FIELD_MAP:
+                if value is None:
+                    continue                      # absent is not zero
+                internal, scale = MNRE_FIELD_MAP[name]
+                number = _as_float(value, None)
+                if number is not None:
+                    out[internal] = number * scale
+                continue
+            m = MNRE_DC_KEY.match(name)
+            if m:
+                slot = dc.setdefault(int(m.group(2)), {"index": int(m.group(2))})
+                number = _as_float(value, None)
+                if m.group(1) == "KW" and number is not None:
+                    number *= 1000                # kW -> W
+                slot[{"V": "voltage", "I": "current", "KW": "power"}[m.group(1)]] = number
+                continue
+            m = MNRE_FAULT_KEY.match(name)
+            if m:
+                faults[f"ft{m.group(1)}"] = value
+                continue
+            if name == "IST":
+                if value is not None:
+                    out["status"] = str(value)
+                continue
+            extra[f"mnre_{name.lower()}"] = value  # ASN_32, POWR/Y/B, TON, LON, ...
+
+        if dc:
+            # One entry per DC input. MNRE reports V, I and kW for each, so it
+            # fills the string view; the same values seed the MPPT view.
+            out["strings"] = [dc[i] for i in sorted(dc)]
+            out["mppt"] = [
+                {"index": i, "voltage": dc[i].get("voltage"), "power": dc[i].get("power")}
+                for i in sorted(dc)
+            ]
+            powers = [e["power"] for e in out["strings"] if e.get("power") is not None]
+            if powers:
+                out["total_dc_power"] = sum(powers)
+        if faults:
+            out["fault_words"] = faults
+            active = [f"{k.upper()}={v}" for k, v in sorted(faults.items()) if v not in (None, 0, "0")]
+            out["active_faults"] = active
+            out["hw_fault"] = 1 if active else 0
+
+        out["inverter_id"] = inverter
+        if envelope.get("TIMESTAMP"):
+            out["timestamp"] = envelope["TIMESTAMP"]   # local time, DEVICE_TIMEZONE
+        if envelope.get("backlog") in (True, 1, "1", "true", "True"):
+            out["queued_offline"] = True
+        for key, value in envelope.items():
+            if key not in ("TIMESTAMP", "backlog"):
+                out.setdefault(key, value)
+        out.update(extra)
+        points.append(out)
+    return points
 
 
 # Register 40379, protocol §6.1 no.71.
@@ -497,7 +613,7 @@ def extract_device_id(topic: str, payload: Dict[str, Any]) -> Optional[str]:
         if match:
             return match.group(1)
     if isinstance(payload, dict):
-        for key in ("device_id", "serial_number", "IMEI", "imei"):
+        for key in ("device_id", "serial_number", "gateway_serial", "IMEI", "imei"):
             value = payload.get(key)
             if isinstance(value, str) and value:
                 return value

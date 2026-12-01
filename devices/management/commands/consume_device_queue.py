@@ -32,8 +32,10 @@ from devices.services import (
     build_reading_instance,
     extract_device_id,
     get_or_create_device,
+    is_mnre_payload,
     is_v2_payload,
     mark_gateway_offline,
+    mnre_to_internal,
     normalize_reading,
     parse_gw_status,
     should_save_message,
@@ -179,8 +181,16 @@ class Command(BaseCommand):
                     logger.exception("Failed to apply gateway status | topic=%s", topic)
                 continue
 
-            # A device may batch several readings into one message.
-            points = data if isinstance(data, list) else [data]
+            # A device may batch several readings into one message. An MNRE
+            # annexure-2 message is the other way round: ONE object carrying
+            # every inverter behind the gateway, split here into one point each.
+            if is_mnre_payload(topic, data) and isinstance(data, dict):
+                points = mnre_to_internal(data)
+                if not points:
+                    logger.warning("MNRE message with no IG- inverter blocks | topic=%s", topic)
+                    continue
+            else:
+                points = data if isinstance(data, list) else [data]
             first_point = points[0] if points and isinstance(points[0], dict) else {}
             device_id = extract_device_id(topic, first_point)
             if not device_id:
