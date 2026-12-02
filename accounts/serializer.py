@@ -62,7 +62,10 @@ class UserSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = User
-        fields = ["id", "email", "name", "role", "department", "contact_number"]
+        fields = ["id", "email", "name", "role", "department", "contact_number", "is_staff"]
+        # is_staff gates the inverter start/stop controls in the UI. Read-only:
+        # the API enforces it server-side regardless of what the client shows.
+        read_only_fields = ["is_staff"]
 
     def get_name(self, obj):
         return f"{obj.first_name.capitalize()} {obj.last_name.capitalize()}".strip()

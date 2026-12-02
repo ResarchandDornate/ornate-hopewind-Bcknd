@@ -851,9 +851,10 @@ class DeviceViewSet(viewsets.ModelViewSet):
                             status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         body = _command_dict(command)
-        code = (status.HTTP_502_BAD_GATEWAY if command.status == command.PUBLISH_FAILED
-                else status.HTTP_202_ACCEPTED)
-        return Response(body, status=code)
+        if command.status == command.PUBLISH_FAILED:
+            body["detail"] = f"Could not send to the MQTT broker: {command.publish_error}"
+            return Response(body, status=status.HTTP_502_BAD_GATEWAY)
+        return Response(body, status=status.HTTP_202_ACCEPTED)
 
     @action(detail=True, methods=["get"])
     def commands(self, request, pk=None):
