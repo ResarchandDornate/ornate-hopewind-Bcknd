@@ -284,3 +284,48 @@ class MeterQueueIngestTests(TestCase):
         self.assertEqual(body["meters"][0]["meter_serial"], "EM6400-0001")
         self.assertEqual(len(body["results"]), 2)
         self.assertEqual(str(body["meters"][0]["latest"]["timestamp"])[:16], "2026-12-03 05:45")
+
+
+@override_settings(CHANNEL_LAYERS={"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}})
+class HourBucketTests(TestCase):
+    """The same reading sent as v2 (UTC epoch) and MNRE (IST string) must land in
+    ONE hourly row — it used to land in a :00 row and a :30 row and count twice."""
+
+    def test_v2_and_mnre_same_reading_one_hour_row(self):
+        from devices.models import DeviceAggregate
+        from devices.signals import hour_bucket
+
+        get_user_model().objects.create_superuser(email="admin@example.com", password="x")
+        ist = datetime(2026, 12, 3, 12, 9, 15, tzinfo=ZoneInfo("Asia/Kolkata"))
+        self.assertEqual(hour_bucket(ist), datetime(2026, 12, 3, 6, 0, tzinfo=ZoneInfo("UTC")))
+        self.assertEqual(hour_bucket(datetime(2026, 12, 3, 12, 9)),   # naive = IST
+                         datetime(2026, 12, 3, 6, 0, tzinfo=ZoneInfo("UTC")))
+
+        v2 = {"v": 2, "p": 9000.0, "id": 1, "ts": int(ist.timestamp())}
+        mnre = dict(SAMPLE, TIMESTAMP="2026-12-03 12:09:15")
+        cmd = Command()
+        cmd.channel_layer = None
+        with mock.patch("devices.management.commands.consume_device_queue.ack"):
+            cmd._process_batch([
+                ("1-0", {"topic": "ornate/default/OSL-DL-A4C1387F/inv/1/data", "payload": json.dumps(v2)}),
+                ("1-1", {"topic": TOPIC, "payload": json.dumps(mnre)}),
+            ])
+        device = Device.objects.get(serial_number="OSL-DL-A4C1387F")
+        self.assertEqual(DeviceReading.objects.filter(device=device).count(), 1)
+        rows = list(DeviceAggregate.objects.filter(device=device).values_list("measurement_time", flat=True))
+        self.assertEqual(rows, [datetime(2026, 12, 3, 6, 0, tzinfo=ZoneInfo("UTC"))])
+
+    def test_rebuild_covers_real_inverters(self):
+        from django.core.management import call_command
+
+        from devices.models import DeviceAggregate
+
+        user = get_user_model().objects.create_superuser(email="admin@example.com", password="x")
+        device = Device.objects.create(user=user, serial_number="GW-R", name="GW")
+        for unit in (1, 2):
+            DeviceReading.objects.bulk_create([DeviceReading(
+                device=device, inverter_id=unit, power=Decimal("1000"),
+                timestamp=datetime(2026, 12, 3, 6, m, tzinfo=ZoneInfo("UTC"))) for m in (0, 30)])
+        call_command("rebuild_aggregates", "--days", "0", stdout=open("/dev/null", "w"))
+        self.assertEqual(sorted(DeviceAggregate.objects.filter(device=device)
+                                .values_list("inverter_id", flat=True)), [1, 2])

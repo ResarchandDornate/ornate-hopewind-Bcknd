@@ -11,6 +11,7 @@ counter would double-count them.
 """
 
 import logging
+from datetime import timezone as dt_timezone
 from decimal import Decimal
 
 from django.db.models import Avg, Count
@@ -23,6 +24,21 @@ from .models import DeviceAggregate, DeviceReading
 logger = logging.getLogger(__name__)
 
 
+def hour_bucket(ts):
+    """The UTC hour a reading belongs to.
+
+    Timestamps reach the worker in two zones: MNRE/v1 strings are parsed as
+    IST (+05:30) and v2 epochs as UTC. `.replace(minute=0)` on an IST datetime
+    gives an hour starting at :30 UTC, so the same reading used to land in a
+    :00 row via one path and a :30 row via the other, and daily totals counted
+    it twice. Converting to UTC first gives every reading exactly one hour.
+    """
+    if timezone.is_naive(ts):
+        # Naive = Django's TIME_ZONE (IST), never the host clock's zone.
+        ts = timezone.make_aware(ts)
+    return ts.astimezone(dt_timezone.utc).replace(minute=0, second=0, microsecond=0)
+
+
 def recompute_aggregate(device, hour_start, inverter_id=0):
     """Rebuild one hourly aggregate from its readings.
 
@@ -31,6 +47,9 @@ def recompute_aggregate(device, hour_start, inverter_id=0):
     if it were one — so each slave gets its own hourly row. `inverter_id=0` is the
     device that publishes directly, with no Modbus bus behind it.
     """
+    # Normalise whatever the caller passed, so no code path can create a
+    # misaligned (:30) hour row again.
+    hour_start = hour_bucket(hour_start)
     hour_readings = DeviceReading.objects.filter(
         device=device,
         inverter_id=inverter_id,
@@ -81,7 +100,7 @@ def update_device_aggregate(sender, instance, created, **kwargs):
         return
 
     try:
-        hour_start = instance.timestamp.replace(minute=0, second=0, microsecond=0)
+        hour_start = hour_bucket(instance.timestamp)
         recompute_aggregate(instance.device, hour_start, instance.inverter_id)
     except Exception:
         # An aggregate failure must never roll back the reading itself — the raw

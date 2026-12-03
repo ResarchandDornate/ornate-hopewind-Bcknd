@@ -45,7 +45,7 @@ from devices.services import (
     v2_to_internal,
     validate_message,
 )
-from devices.signals import recompute_aggregate
+from devices.signals import hour_bucket, recompute_aggregate
 
 logger = logging.getLogger(__name__)
 
@@ -277,7 +277,7 @@ class Command(BaseCommand):
                         (
                             device.pk,
                             obj.inverter_id,
-                            obj.timestamp.replace(minute=0, second=0, microsecond=0),
+                            hour_bucket(obj.timestamp),
                         )
                     )
                     device_touch[device.pk] = {
