@@ -857,6 +857,44 @@ class DeviceViewSet(viewsets.ModelViewSet):
         return Response(body, status=status.HTTP_202_ACCEPTED)
 
     @action(detail=True, methods=["get"])
+    def meter(self, request, pk=None):
+        """Energy-meter (RS485) readings for this gateway — the stream that runs
+        in parallel with the inverter (Modbus TCP) readings.
+
+        ?range=24h (also date/start/end, as for readings) &meter_id=<n>
+        Returns every meter's latest reading plus the series, newest first,
+        capped at 2000 rows.
+        """
+        from .models import MeterReading
+
+        device = self.get_object()
+        qs = MeterReading.objects.filter(device=device)
+        meter_param = request.query_params.get("meter_id", "")
+        if meter_param.isdigit():
+            qs = qs.filter(meter_id=int(meter_param))
+
+        fields = [
+            f.name for f in MeterReading._meta.concrete_fields
+            if f.name not in ("device", "created_at")
+        ]
+        meters = []
+        for meter_id in qs.order_by().values_list("meter_id", flat=True).distinct():
+            latest = (
+                qs.filter(meter_id=meter_id, queued_offline=False)
+                .order_by("-timestamp").values(*fields).first()
+            )
+            if latest:
+                meters.append({"meter_id": meter_id, "meter_serial": latest["meter_serial"],
+                               "latest": latest})
+        meters.sort(key=lambda m: m["meter_id"])
+
+        params = request.query_params.copy()
+        if not any(params.get(k) for k in ("range", "date", "start", "end")):
+            params["range"] = "24h"
+        series = apply_time_filters(qs, params).order_by("-timestamp").values(*fields)[:2000]
+        return Response({"meters": meters, "results": list(series)})
+
+    @action(detail=True, methods=["get"])
     def commands(self, request, pk=None):
         """Command history for this gateway, newest first. ?unit_id=&limit= (max 200)."""
         device = self.get_object()

@@ -23,7 +23,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from devices.commands import CMD_RESPONSE_TOPIC, CMD_TOPIC, apply_command_response
-from devices.models import Device, DeviceReading
+from devices.models import Device, DeviceReading, MeterReading
 from devices.queue_client import ack, ensure_consumer_group, read_batch
 from devices.services import (
     V2_GW_STATUS_TOPIC,
@@ -36,6 +36,7 @@ from devices.services import (
     is_mnre_payload,
     is_v2_payload,
     mark_gateway_offline,
+    mnre_meter_points,
     mnre_to_internal,
     normalize_reading,
     parse_gw_status,
@@ -67,6 +68,12 @@ UPSERT_FIELDS = [
     "metrics", "queued_offline", "timestamp_is_estimated",
 ]
 
+# Every MeterReading column except the (device, meter_id, timestamp) key.
+METER_UPSERT_FIELDS = [
+    f.name for f in MeterReading._meta.concrete_fields
+    if f.name not in ("id", "device", "meter_id", "timestamp", "created_at")
+]
+
 BATCH_COUNT = 100
 BLOCK_MS = 2000
 
@@ -94,6 +101,7 @@ class Command(BaseCommand):
 
     def _process_batch(self, entries):
         objs = []
+        meter_objs = []
         # One status update per device per batch, not per reading.
         # Last-write-wins within the batch, matching arrival order.
         device_touch = {}
@@ -201,14 +209,21 @@ class Command(BaseCommand):
             # A device may batch several readings into one message. An MNRE
             # annexure-2 message is the other way round: ONE object carrying
             # every inverter behind the gateway, split here into one point each.
+            # It may also carry MS- energy-meter blocks (RS485), alone or next to
+            # the IG- inverter blocks (Modbus TCP) — the two run in parallel and
+            # are stored apart: meters in MeterReading, inverters here.
+            meter_points = []
             if is_mnre_payload(topic, data) and isinstance(data, dict):
                 points = mnre_to_internal(data)
-                if not points:
-                    logger.warning("MNRE message with no IG- inverter blocks | topic=%s", topic)
+                meter_points = mnre_meter_points(data)
+                if not points and not meter_points:
+                    logger.warning("MNRE message with no IG-/IS-/MS- blocks | topic=%s", topic)
                     continue
             else:
                 points = data if isinstance(data, list) else [data]
-            first_point = points[0] if points and isinstance(points[0], dict) else {}
+            first_point = points[0] if points and isinstance(points[0], dict) else (
+                data if isinstance(data, dict) else {}
+            )
             device_id = extract_device_id(topic, first_point)
             if not device_id:
                 logger.warning("Could not extract device_id | topic=%s", topic)
@@ -219,6 +234,25 @@ class Command(BaseCommand):
             except Exception:
                 logger.exception("Failed to resolve device | device_id=%s", device_id)
                 continue
+
+            for mp in meter_points:
+                try:
+                    is_estimated = mp["timestamp"] is None
+                    fields = {k: v for k, v in mp.items() if k not in ("timestamp",)}
+                    meter_objs.append(MeterReading(
+                        device=device,
+                        timestamp=timezone.now() if is_estimated else mp["timestamp"],
+                        timestamp_is_estimated=is_estimated,
+                        **fields,
+                    ))
+                    device_touch[device.pk] = {
+                        "last_ingest_at": timezone.now(),
+                        "last_ingest_was_backlog": bool(mp.get("queued_offline")),
+                        "last_ingest_was_quarantined": is_estimated,
+                    }
+                    saw_data = True
+                except Exception:
+                    logger.exception("Failed to process meter point | device_id=%s", device_id)
 
             for point in points:
                 if not isinstance(point, dict):
@@ -255,6 +289,28 @@ class Command(BaseCommand):
                 except Exception:
                     # One bad reading must never abort the rest of the batch.
                     logger.exception("Failed to process queued point | device_id=%s", device_id)
+
+        if meter_objs:
+            # Same in-batch de-dup + upsert rule as inverter readings, on the
+            # meter's own (device, meter_id, timestamp) key.
+            deduped_m = {}
+            for o in meter_objs:
+                deduped_m[(o.device_id, o.meter_id, o.timestamp)] = o
+            meter_objs = list(deduped_m.values())
+            with transaction.atomic():
+                MeterReading.objects.bulk_create(
+                    meter_objs,
+                    update_conflicts=True,
+                    unique_fields=["device", "meter_id", "timestamp"],
+                    update_fields=METER_UPSERT_FIELDS,
+                )
+                if not objs:
+                    for device_pk, touch in device_touch.items():
+                        Device.objects.filter(pk=device_pk).update(**touch)
+            self.stdout.write(
+                f"{timezone.now().isoformat()} meter batch processed | "
+                f"meter_readings={len(meter_objs)}"
+            )
 
         if objs:
             # Collapse duplicates WITHIN the batch before upserting. Postgres

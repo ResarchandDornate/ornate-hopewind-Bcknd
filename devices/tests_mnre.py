@@ -190,3 +190,97 @@ class InverterCommandTests(TestCase):
         history = self.client.get(f"/api/devices/devices/{self.device.pk}/commands/").data["results"]
         self.assertEqual(history[0]["status"], "success")
         self.assertEqual(history[0]["response"]["modbus_ack"], True)
+
+
+# The device team's EM6400 sample, with real-looking numbers in place of zeros.
+METER_SAMPLE = {
+    "VD": 5, "TIMESTAMP": "2026-12-03 11:00:00", "MAXINDEX": 96, "INDEX": 1, "LOAD": 0,
+    "STINTERVAL": 15, "MSGID": "", "DATE": 261203, "IMEI": "865785080242167",
+    "ASN_22": "EM6400-0001", "MTDET": "registered", "POTP": None, "COTP": None,
+    "MS-1-0---DATE": 261203, "MS-1-0---TIME": 110000,
+    "MS-1-0---IR": 10.0, "MS-1-0---IY": 11.0, "MS-1-0---IB": 12.0,
+    "MS-1-0---VRN": 230.0, "MS-1-0---VYN": 231.0, "MS-1-0---VBN": 229.0,
+    "MS-1-0---VRY": 398.0, "MS-1-0---VYB": 399.0, "MS-1-0---VBR": 397.0,
+    "MS-1-0---PFR": 0.99, "MS-1-0---PFY": 0.98, "MS-1-0---PFB": 0.97, "MS-1-0---PF": 0.98,
+    "MS-1-0---FRQ": 50.01,
+    "MS-1-0---POWR": 2.2, "MS-1-0---POWY": 2.4, "MS-1-0---POWB": 2.6, "MS-1-0---POW": 7.2,
+    "MS-1-0---RPOWR": 0.1, "MS-1-0---RPOWY": 0.1, "MS-1-0---RPOWB": 0.1, "MS-1-0---RPOW": 0.3,
+    "MS-1-0---APOWR": 2.3, "MS-1-0---APOWY": 2.5, "MS-1-0---APOWB": 2.7, "MS-1-0---APOW": 7.5,
+    "MS-1-0---KWHIMP": 1500.5, "MS-1-0---KWHEXP": 9200.25, "MS-1-0---KWHNET": -7699.75,
+    "MS-1-0---KVAHIMP": 1600.0, "MS-1-0---KVAHEXP": 9400.0, "MS-1-0---KVAHNET": None,
+}
+
+
+class MeterParsingTests(TestCase):
+    def test_meter_sample_maps_to_columns(self):
+        from devices.services import mnre_meter_points
+
+        self.assertTrue(is_mnre_payload("ornate/s/GW/meter/data", {}))
+        self.assertTrue(is_mnre_payload("anything", METER_SAMPLE))      # MS- keys alone
+        self.assertEqual(mnre_to_internal(METER_SAMPLE), [])             # no inverter rows
+        (m,) = mnre_meter_points(METER_SAMPLE)
+        self.assertEqual(m["meter_id"], 1)
+        self.assertEqual(m["meter_serial"], "EM6400-0001")
+        self.assertEqual(m["voltage_a"], Decimal("230.00"))
+        self.assertEqual(m["voltage_ab"], Decimal("398.00"))
+        self.assertEqual(m["current_c"], Decimal("12.00"))
+        self.assertEqual(m["power"], Decimal("7200.00"))                 # kW -> W
+        self.assertEqual(m["power_b"], Decimal("2400.00"))
+        self.assertEqual(m["reactive_power"], Decimal("300.00"))
+        self.assertEqual(m["apparent_power_c"], Decimal("2700.00"))
+        self.assertEqual(m["power_factor_a"], Decimal("0.9900"))
+        self.assertEqual(m["grid_frequency"], Decimal("50.01"))
+        self.assertEqual(m["energy_export_kwh"], Decimal("9200.250"))
+        self.assertEqual(m["energy_net_kwh"], Decimal("-7699.750"))
+        self.assertIsNone(m["apparent_energy_net_kvah"])                 # null stays null
+        self.assertEqual(m["timestamp"], datetime(2026, 12, 3, 5, 30, tzinfo=ZoneInfo("UTC")))
+        self.assertEqual(m["metrics"]["MTDET"], "registered")
+        self.assertEqual(m["metrics"]["ms_time"], 110000)
+
+    def test_meter_own_date_time_when_envelope_clock_missing(self):
+        from devices.services import mnre_meter_points
+
+        (m,) = mnre_meter_points(dict(METER_SAMPLE, TIMESTAMP=None))
+        self.assertEqual(m["timestamp"], datetime(2026, 12, 3, 5, 30, tzinfo=ZoneInfo("UTC")))
+
+    def test_combined_message_splits_inverter_and_meter(self):
+        from devices.services import mnre_meter_points
+
+        combined = dict(SAMPLE, **{k: v for k, v in METER_SAMPLE.items() if k.startswith("MS-")})
+        combined["ASN_22"] = "EM6400-0001"
+        inv = mnre_to_internal(combined)
+        self.assertEqual(len(inv), 1)
+        self.assertFalse(any(k.startswith("MS-") or k == "ASN_22" for k in inv[0]))
+        self.assertEqual(len(mnre_meter_points(combined)), 1)
+
+
+@override_settings(CHANNEL_LAYERS={"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}})
+class MeterQueueIngestTests(TestCase):
+    def test_parallel_streams_stored_apart_and_served(self):
+        from rest_framework.test import APIClient
+
+        from devices.models import MeterReading
+
+        user = get_user_model().objects.create_superuser(email="admin@example.com", password="x")
+        combined = dict(SAMPLE, **{k: v for k, v in METER_SAMPLE.items() if k.startswith("MS-")})
+        combined["ASN_22"] = "EM6400-0001"
+        cmd = Command()
+        cmd.channel_layer = None
+        with mock.patch("devices.management.commands.consume_device_queue.ack"):
+            cmd._process_batch([
+                ("1-0", {"topic": TOPIC, "payload": json.dumps(combined)}),
+                # Meter alone on its own topic, one interval later.
+                ("1-1", {"topic": "ornate/default/OSL-DL-A4C1387F/meter/data",
+                         "payload": json.dumps(dict(METER_SAMPLE, TIMESTAMP="2026-12-03 11:15:00"))}),
+            ])
+        device = Device.objects.get(serial_number="OSL-DL-A4C1387F")
+        self.assertEqual(DeviceReading.objects.filter(device=device).count(), 1)   # inverter only
+        self.assertEqual(MeterReading.objects.filter(device=device).count(), 2)
+        self.assertEqual(DeviceReading.objects.get(device=device).power, Decimal("6500.00"))
+
+        client = APIClient()
+        client.force_authenticate(user)
+        body = client.get(f"/api/devices/devices/{device.pk}/meter/?start=2026-12-01T00:00:00Z").data
+        self.assertEqual(body["meters"][0]["meter_serial"], "EM6400-0001")
+        self.assertEqual(len(body["results"]), 2)
+        self.assertEqual(str(body["meters"][0]["latest"]["timestamp"])[:16], "2026-12-03 05:45")

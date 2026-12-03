@@ -38,6 +38,8 @@ TOPIC_PATTERNS = [
     # MNRE draft annexure-2: ornate/<site>/<gw_serial>/mnre/data. One message
     # carries every inverter behind the gateway as IG-<n>-... key blocks.
     re.compile(r"^ornate/[^/]+/([^/]+)/mnre/data$"),
+    # RS485 energy meter on its own topic (same MNRE MS- keys).
+    re.compile(r"^ornate/[^/]+/([^/]+)/meter/data$"),
 ]
 
 # ── Schema v2 (UnityESS datalogger firmware v1.4+) ───────────────────────────
@@ -243,7 +245,9 @@ def is_mnre_payload(topic: str, data: Any) -> bool:
     """Route on the topic; also accept the self-declared schema on any topic,
     so a gateway published to a slightly different path is still parsed
     rather than stored as an empty reading."""
-    if MNRE_DATA_TOPIC.match(topic or ""):
+    if MNRE_DATA_TOPIC.match(topic or "") or METER_DATA_TOPIC.match(topic or ""):
+        return True
+    if has_meter_keys(data):
         return True
     return isinstance(data, dict) and str(data.get("schema", "")).lower().startswith("mnre")
 
@@ -260,6 +264,8 @@ def mnre_to_internal(doc: Dict[str, Any]) -> list:
         m = MNRE_KEY.match(str(key))
         if m:
             blocks.setdefault(int(m.group(1)), {})[m.group(3).upper()] = value
+        elif MNRE_METER_KEY.match(str(key)) or key in MNRE_METER_ENVELOPE:
+            continue                      # meter data — see mnre_meter_points()
         else:
             envelope[key] = value
 
@@ -324,6 +330,103 @@ def mnre_to_internal(doc: Dict[str, Any]) -> list:
                 out.setdefault(key, value)
         out.update(extra)
         points.append(out)
+    return points
+
+
+# ── MNRE energy meter (RS485, e.g. Schneider EM6400) ─────────────────────────
+# Keys MS-<meter>-<sub>---<FIELD>, sent either in the same mnre/data message
+# as the IG- inverter blocks or on their own (mnre/data or meter/data). They
+# are stored in MeterReading, never DeviceReading — see that model.
+MNRE_METER_KEY = re.compile(r"^MS-(\d+)-(\d+)-+([A-Za-z0-9_]+)$")
+MNRE_METER_ENVELOPE = {"ASN_22", "MTDET"}
+METER_DATA_TOPIC = re.compile(r"^ornate/([^/]+)/([^/]+)/meter/data$")
+
+# MNRE meter field -> (MeterReading column, multiplier). kW/kvar/kVA -> W/var/VA.
+MNRE_METER_FIELD_MAP = {
+    "VRN": ("voltage_a", 1), "VYN": ("voltage_b", 1), "VBN": ("voltage_c", 1),
+    "VRY": ("voltage_ab", 1), "VYB": ("voltage_bc", 1), "VBR": ("voltage_ca", 1),
+    "IR": ("current_a", 1), "IY": ("current_b", 1), "IB": ("current_c", 1),
+    "PF": ("power_factor", 1),
+    "PFR": ("power_factor_a", 1), "PFY": ("power_factor_b", 1), "PFB": ("power_factor_c", 1),
+    "FRQ": ("grid_frequency", 1),
+    "POW": ("power", 1000),
+    "POWR": ("power_a", 1000), "POWY": ("power_b", 1000), "POWB": ("power_c", 1000),
+    "RPOW": ("reactive_power", 1000),
+    "RPOWR": ("reactive_power_a", 1000), "RPOWY": ("reactive_power_b", 1000),
+    "RPOWB": ("reactive_power_c", 1000),
+    "APOW": ("apparent_power", 1000),
+    "APOWR": ("apparent_power_a", 1000), "APOWY": ("apparent_power_b", 1000),
+    "APOWB": ("apparent_power_c", 1000),
+    "KWHIMP": ("energy_import_kwh", 1), "KWHEXP": ("energy_export_kwh", 1),
+    "KWHNET": ("energy_net_kwh", 1),
+    "KVAHIMP": ("apparent_energy_import_kvah", 1),
+    "KVAHEXP": ("apparent_energy_export_kvah", 1),
+    "KVAHNET": ("apparent_energy_net_kvah", 1),
+}
+# Decimal places per column, matching the model.
+_METER_PLACES = {
+    "power_factor": 4, "power_factor_a": 4, "power_factor_b": 4, "power_factor_c": 4,
+    "energy_import_kwh": 3, "energy_export_kwh": 3, "energy_net_kwh": 3,
+    "apparent_energy_import_kvah": 3, "apparent_energy_export_kvah": 3,
+    "apparent_energy_net_kvah": 3,
+}
+
+
+def has_meter_keys(data: Any) -> bool:
+    return isinstance(data, dict) and any(MNRE_METER_KEY.match(str(k)) for k in data)
+
+
+def _meter_block_timestamp(fields: Dict[str, Any]) -> Optional[str]:
+    """MS-n-0---DATE (yymmdd) + TIME (hhmmss) -> 'YYYY-MM-DD HH:MM:SS' (IST)."""
+    date, time_ = fields.get("DATE"), fields.get("TIME")
+    if date in (None, "") or time_ in (None, ""):
+        return None
+    try:
+        d, t = f"{int(date):06d}", f"{int(time_):06d}"
+    except (TypeError, ValueError):
+        return None
+    return f"20{d[0:2]}-{d[2:4]}-{d[4:6]} {t[0:2]}:{t[2:4]}:{t[4:6]}"
+
+
+def mnre_meter_points(doc: Dict[str, Any]) -> list:
+    """One dict per MS-<n> meter block: MeterReading column values (Decimals
+    in W/var/VA, kWh/kVAh), plus meter_id, meter_serial, timestamp (aware or
+    None when the logger clock is unsynced), queued_offline and metrics."""
+    blocks: Dict[int, Dict[str, Any]] = {}
+    envelope: Dict[str, Any] = {}
+    for key, value in doc.items():
+        m = MNRE_METER_KEY.match(str(key))
+        if m:
+            blocks.setdefault(int(m.group(1)), {})[m.group(3).upper()] = value
+        elif not MNRE_KEY.match(str(key)):
+            envelope[key] = value
+
+    points = []
+    for meter_id, fields in sorted(blocks.items()):
+        row: Dict[str, Any] = {"meter_id": meter_id}
+        metrics: Dict[str, Any] = {}
+        for name, value in fields.items():
+            if name in MNRE_METER_FIELD_MAP:
+                column, scale = MNRE_METER_FIELD_MAP[name]
+                number = _as_float(value, None)       # null stays null
+                row[column] = (
+                    _dec(number * scale, _METER_PLACES.get(column, 2))
+                    if number is not None else None
+                )
+            else:
+                metrics[f"ms_{name.lower()}"] = value  # DATE, TIME, anything new
+
+        # Envelope TIMESTAMP first (same clock as the inverter rows), else the
+        # meter block's own DATE/TIME.
+        raw_ts = envelope.get("TIMESTAMP") or _meter_block_timestamp(fields)
+        row["timestamp"] = parse_device_timestamp(raw_ts)
+        row["queued_offline"] = envelope.get("backlog") in (True, 1, "1", "true", "True")
+        row["meter_serial"] = str(envelope.get("ASN_22") or "")[:64]
+        for key, value in envelope.items():
+            if key not in ("TIMESTAMP", "backlog", "ASN_22"):
+                metrics.setdefault(key, value)
+        row["metrics"] = metrics
+        points.append(row)
     return points
 
 

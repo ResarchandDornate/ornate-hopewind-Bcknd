@@ -858,3 +858,84 @@ class InverterCommand(models.Model):
 
     def __str__(self):
         return f"{self.device.serial_number}/unit{self.unit_id} {self.cmd} {self.msgid} ({self.status})"
+
+
+def _meter_decimal(help_text="", digits=12, places=2):
+    return models.DecimalField(
+        max_digits=digits, decimal_places=places, null=True, blank=True, help_text=help_text
+    )
+
+
+class MeterReading(models.Model):
+    """One reading from an energy meter (e.g. Schneider EM6400) on the
+    datalogger's RS485 bus, sent as MNRE `MS-<n>-0---<FIELD>` keys.
+
+    Deliberately NOT a DeviceReading row. Every generation / site-power /
+    aggregate query sums DeviceReading.power across a gateway's units, so a
+    meter stored there would be counted as an extra inverter. The inverter
+    (Modbus TCP) and the meter (RS485) are two parallel streams.
+
+    Fields the inverter readings already have keep the SAME name and unit
+    (voltage_a, voltage_ab, current_a, power_factor, grid_frequency, power,
+    reactive_power, apparent_power) so the UI and any future code treat them
+    alike. Only meter-specific points are new. Power-type values are stored in
+    W / var / VA (MNRE sends kW / kvar / kVA); energy in kWh / kVAh.
+    """
+
+    device = models.ForeignKey(Device, on_delete=models.PROTECT, related_name="meter_readings")
+    meter_id = models.PositiveSmallIntegerField(help_text="n in MS-<n>-0---… keys")
+    meter_serial = models.CharField(max_length=64, blank=True, default="", help_text="ASN_22")
+    timestamp = models.DateTimeField(db_index=True)
+    timestamp_is_estimated = models.BooleanField(default=False)
+    queued_offline = models.BooleanField(default=False)
+
+    # ---- same points as DeviceReading -----------------------------------
+    voltage_a = _meter_decimal("VRN (V)")
+    voltage_b = _meter_decimal("VYN (V)")
+    voltage_c = _meter_decimal("VBN (V)")
+    voltage_ab = _meter_decimal("VRY (V)")
+    voltage_bc = _meter_decimal("VYB (V)")
+    voltage_ca = _meter_decimal("VBR (V)")
+    current_a = _meter_decimal("IR (A)")
+    current_b = _meter_decimal("IY (A)")
+    current_c = _meter_decimal("IB (A)")
+    power_factor = _meter_decimal("PF, total", digits=5, places=4)
+    grid_frequency = _meter_decimal("FRQ (Hz)", digits=6)
+    power = _meter_decimal("POW, total active power (W)")
+    reactive_power = _meter_decimal("RPOW, total reactive power (var)")
+    apparent_power = _meter_decimal("APOW, total apparent power (VA)")
+
+    # ---- meter-only points ----------------------------------------------
+    power_factor_a = _meter_decimal("PFR", digits=5, places=4)
+    power_factor_b = _meter_decimal("PFY", digits=5, places=4)
+    power_factor_c = _meter_decimal("PFB", digits=5, places=4)
+    power_a = _meter_decimal("POWR (W)")
+    power_b = _meter_decimal("POWY (W)")
+    power_c = _meter_decimal("POWB (W)")
+    reactive_power_a = _meter_decimal("RPOWR (var)")
+    reactive_power_b = _meter_decimal("RPOWY (var)")
+    reactive_power_c = _meter_decimal("RPOWB (var)")
+    apparent_power_a = _meter_decimal("APOWR (VA)")
+    apparent_power_b = _meter_decimal("APOWY (VA)")
+    apparent_power_c = _meter_decimal("APOWB (VA)")
+    energy_import_kwh = _meter_decimal("KWHIMP", digits=16, places=3)
+    energy_export_kwh = _meter_decimal("KWHEXP", digits=16, places=3)
+    energy_net_kwh = _meter_decimal("KWHNET", digits=16, places=3)
+    apparent_energy_import_kvah = _meter_decimal("KVAHIMP", digits=16, places=3)
+    apparent_energy_export_kvah = _meter_decimal("KVAHEXP", digits=16, places=3)
+    apparent_energy_net_kvah = _meter_decimal("KVAHNET", digits=16, places=3)
+
+    metrics = models.JSONField(default=dict, blank=True, help_text="Envelope and unmapped keys")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-timestamp"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["device", "meter_id", "timestamp"], name="uniq_meter_reading"
+            )
+        ]
+        indexes = [models.Index(fields=["device", "meter_id", "-timestamp"])]
+
+    def __str__(self):
+        return f"{self.device.serial_number}/meter{self.meter_id} @ {self.timestamp}"

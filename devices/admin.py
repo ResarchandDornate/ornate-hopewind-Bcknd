@@ -67,3 +67,25 @@ class InverterCommandAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+from .models import MeterReading  # noqa: E402
+
+
+@admin.register(MeterReading)
+class MeterReadingAdmin(admin.ModelAdmin):
+    """Read-only: telemetry is never edited or deleted by hand."""
+
+    list_display = ["timestamp", "device", "meter_id", "meter_serial", "power", "energy_import_kwh",
+                    "energy_export_kwh"]
+    list_filter = ["meter_id"]
+    search_fields = ["device__serial_number", "meter_serial"]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
