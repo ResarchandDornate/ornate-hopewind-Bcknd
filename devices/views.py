@@ -410,7 +410,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
     def generation(self, request):
         """Time-bucketed power series for the dashboard chart.
 
-        `?range=` picks the window (1h/24h/7d/30d) and the bucket size follows
+        `?range=` picks the window (1h/24h/3d/7d/30d) and the bucket size follows
         from it. `?device=` narrows to one datalogger; otherwise this is the
         fleet total. `?inverter_id=` isolates one unit behind a gateway.
 
@@ -425,11 +425,11 @@ class DeviceViewSet(viewsets.ModelViewSet):
            averaging them is right), then SUM those per-unit values across
            units and devices.
 
-        2. RESOLUTION IS ABOUT THE SHAPE OF THE CURVE. A 24h window on hourly
-           rollups draws 24 points, so an hour of real behaviour - a cloud
-           passing, an inverter tripping and recovering - is a straight line
-           between two dots. Raw readings are kept for everything up to a day,
-           which at a 30s cadence is per-minute detail.
+        2. RESOLUTION IS ABOUT THE SHAPE OF THE CURVE. A short window on hourly
+           rollups draws only a few points, so real behaviour becomes a
+           straight line between dots. Keep observed readings through three
+           days; longer windows use daily aggregates to keep the response
+           compact.
         """
         range_param = (request.query_params.get("range") or "24h").strip().lower()
         device_id = request.query_params.get("device")
@@ -438,7 +438,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
         match = re.fullmatch(r"(\d+)([hdwmy])", range_param)
         if not match:
             return Response(
-                {"error": "range must look like 1h, 24h, 7d or 30d"},
+                {"error": "range must look like 1h, 24h, 3d, 7d or 30d"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         amount, unit = int(match.group(1)), match.group(2)
@@ -469,9 +469,9 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 slot["samples"] += row.get("samples") or 0
             return by_bucket
 
-        # Up to a full day, plot raw readings at minute resolution - this is the
-        # detail between the hourly dots.
-        if window <= timedelta(days=1):
+        # Up to three days, plot only observed readings, grouped into their
+        # actual minute buckets. Do not fabricate samples between reports.
+        if window <= timedelta(days=3):
             qs = DeviceReading.objects.filter(
                 device__user=request.user, device__is_hidden=False, timestamp__gte=start
             )
@@ -506,8 +506,9 @@ class DeviceViewSet(viewsets.ModelViewSet):
         if inverter_id:
             qs = qs.filter(inverter_id=inverter_id)
 
-        # Beyond a couple of days, hourly points make an unreadable chart.
-        by_day = window > timedelta(days=2)
+        # The raw-reading branch covers the first three days. Longer windows
+        # use daily totals to keep the chart readable.
+        by_day = window > timedelta(days=3)
         truncate = TruncDay if by_day else TruncHour
         rows = (
             qs.annotate(bucket=truncate("measurement_time"))
@@ -596,7 +597,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
         match = re.fullmatch(r"(\d+)([hdwmy])", range_param)
         if not match:
             return Response(
-                {"error": "range must look like 24h, 7d or 30d"},
+                {"error": "range must look like 24h, 3d, 7d or 30d"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         amount, unit = int(match.group(1)), match.group(2)

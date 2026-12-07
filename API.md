@@ -140,20 +140,20 @@ UTC.
 
 ### GET `devices/generation/?range=24h&device=<id>`
 
-Time-bucketed series for the generation chart. Bucket size follows the range, so
-the chart gets a readable number of points instead of every raw reading:
+Series for the generation chart. Short ranges retain the device's observed
+readings (grouped only within the same minute); wider ranges use daily
+aggregates to keep the response compact:
 
 | Range | Source | Bucket | Fields |
 |---|---|---|---|
-| ≤ 6h | raw readings | `minute` | `power_w`, `samples` |
-| > 6h to 2d | hourly aggregates | `hour` | `energy_kwh`, `power_w` |
-| > 2d | hourly aggregates | `day` | `energy_kwh`, `power_w` |
+| ≤ 3d | observed readings | `minute` | `power_w`, `samples` |
+| > 3d | daily aggregates | `day` | `energy_kwh`, `power_w` |
 
 ```json
 {
   "range": "24h",
-  "bucket": "hour",
-  "points": [{ "time": "2026-09-07T12:00:00+05:30", "energy_kwh": 6.938, "power_w": 2312.48 }]
+  "bucket": "minute",
+  "points": [{ "time": "2026-09-07T12:15:00+05:30", "power_w": 2312.48, "samples": 1 }]
 }
 ```
 
