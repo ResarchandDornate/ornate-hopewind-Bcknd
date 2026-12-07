@@ -554,6 +554,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         truncate, window = windows[period]
+        inverter_id = request.query_params.get("inverter_id")
 
         qs = DeviceAggregate.objects.filter(
             device__user=request.user,
@@ -562,6 +563,8 @@ class DeviceViewSet(viewsets.ModelViewSet):
         )
         if device_id:
             qs = qs.filter(device_id=device_id)
+        if inverter_id and inverter_id.isdigit():
+            qs = qs.filter(inverter_id=int(inverter_id))
 
         buckets = (
             qs.annotate(bucket=truncate("measurement_time"))
