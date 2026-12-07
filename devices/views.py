@@ -862,8 +862,8 @@ class DeviceViewSet(viewsets.ModelViewSet):
         in parallel with the inverter (Modbus TCP) readings.
 
         ?range=24h (also date/start/end, as for readings) &meter_id=<n>
-        Returns every meter's latest reading plus the series, newest first,
-        capped at 2000 rows.
+        Returns every meter's latest reading plus the series, newest first.
+        The series is paginated for date-range exports (max page size 5000).
         """
         from .models import MeterReading
 
@@ -891,8 +891,25 @@ class DeviceViewSet(viewsets.ModelViewSet):
         params = request.query_params.copy()
         if not any(params.get(k) for k in ("range", "date", "start", "end")):
             params["range"] = "24h"
-        series = apply_time_filters(qs, params).order_by("-timestamp").values(*fields)[:2000]
-        return Response({"meters": meters, "results": list(series)})
+        series = apply_time_filters(qs, params).order_by("-timestamp").values(*fields)
+        count = series.count()
+        try:
+            page = max(1, int(request.query_params.get("page", 1)))
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            page_size = max(1, min(int(request.query_params.get("page_size", 2000)), 5000))
+        except (TypeError, ValueError):
+            page_size = 2000
+        start_index = (page - 1) * page_size
+        results = list(series[start_index : start_index + page_size])
+        return Response({
+            "meters": meters,
+            "count": count,
+            "page": page,
+            "page_size": page_size,
+            "results": results,
+        })
 
     @action(detail=True, methods=["get"])
     def commands(self, request, pk=None):
