@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from django.conf import settings
 from django.db import connection
 from django.db.models import Avg, Count, Max, Min, OuterRef, Q, Subquery, Sum
+from django.db.models.expressions import RawSQL
 from django.db.models.functions import (
     TruncDay,
     TruncHour,
@@ -144,6 +145,49 @@ def apply_time_filters(qs, query_params, field="timestamp"):
         if end_dt:
             qs = qs.filter(**{f"{field}__lte": end_dt})
     return qs
+
+
+CHART_INTERVAL_MAX_MINUTES = 60
+
+
+def parse_interval(query_params):
+    """`?interval=15` -> 15 (minutes); absent or invalid -> None (no thinning)."""
+    raw = (query_params.get("interval") or "").strip()
+    if not raw.isdigit():
+        return None
+    minutes = int(raw)
+    return minutes if 1 < minutes <= CHART_INTERVAL_MAX_MINUTES else None
+
+
+def thin_to_interval(qs, minutes, unit_field="inverter_id", field="timestamp"):
+    """Keep ONE reading per unit per `minutes`-long clock slot - the first in it.
+
+    The logger reported every minute from 2 Dec to 4 Dec ~15:40 and every 15
+    minutes since. Charts ask for ?interval=15 so the old stretch draws at the
+    same density as the new one. Nothing is deleted: the 1-minute rows stay in
+    the table, and any caller that omits ?interval (exports, the API, the
+    Excel sheets) still gets every row.
+
+    Slots are aligned to the local clock (:00/:15/:30/:45 IST) via date_bin,
+    so a 15-minute reading at :01/:16/:31/:46 always sits alone in its slot
+    and passes through unchanged. Postgres DISTINCT ON picks the earliest row
+    per (device, unit, slot).
+    """
+    if not minutes:
+        return qs
+    # Written as SQL because the ORM cannot DISTINCT ON a computed slot inside
+    # an __in subquery. Identifiers come from the model, never from the
+    # request; the interval and the inner query's values are bound parameters.
+    inner_sql, inner_params = qs.order_by().values("pk").query.sql_with_params()
+    table = qs.model._meta.db_table
+    slot = f"date_bin(%s::interval, t.{field}, TIMESTAMPTZ '2000-01-01 00:00:00+05:30')"
+    keep = RawSQL(
+        f"SELECT DISTINCT ON (t.device_id, t.{unit_field}, {slot}) t.id "
+        f"FROM {table} t WHERE t.id IN ({inner_sql}) "
+        f"ORDER BY t.device_id, t.{unit_field}, {slot}, t.{field}",
+        (f"{minutes} minutes", *inner_params, f"{minutes} minutes"),
+    )
+    return qs.filter(pk__in=keep)
 
 
 def _command_dict(command):
@@ -493,6 +537,9 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 qs = qs.filter(device_id=device_id)
             if inverter_id:
                 qs = qs.filter(inverter_id=inverter_id)
+            # ?interval=15: one reading per 15 min, so the 1-minute days
+            # (2-4 Dec) draw like the 15-minute ones. No rows are removed.
+            qs = thin_to_interval(qs, parse_interval(request.query_params))
 
             rows = (
                 qs.annotate(bucket=TruncMinute("timestamp"))
@@ -909,7 +956,9 @@ class DeviceViewSet(viewsets.ModelViewSet):
         params = request.query_params.copy()
         if not any(params.get(k) for k in ("range", "date", "start", "end")):
             params["range"] = "24h"
-        series = apply_time_filters(qs, params).order_by("-timestamp").values(*fields)
+        series = thin_to_interval(
+            apply_time_filters(qs, params), parse_interval(params), unit_field="meter_id"
+        ).order_by("-timestamp").values(*fields)
         count = series.count()
         try:
             page = max(1, int(request.query_params.get("page", 1)))
@@ -1139,7 +1188,9 @@ class DeviceReadingViewSet(viewsets.ModelViewSet):
         qs = DeviceReading.objects.select_related("device__manufacturer").filter(
             device__user=self.request.user
         )
-        return apply_time_filters(qs, self.request.query_params, field="timestamp")
+        qs = apply_time_filters(qs, self.request.query_params, field="timestamp")
+        # Charts pass ?interval=15; exports and other callers get every row.
+        return thin_to_interval(qs, parse_interval(self.request.query_params))
 
 
 class DeviceAggregateViewSet(viewsets.ReadOnlyModelViewSet):
