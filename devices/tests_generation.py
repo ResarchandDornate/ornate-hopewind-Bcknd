@@ -94,3 +94,38 @@ class GenerationSeriesTests(TestCase):
             "/api/devices/devices/generation/", {"range": "24h"}
         ).json()
         self.assertEqual(100_000, sum(p["power_w"] for p in body["points"]))
+
+
+@override_settings(ALLOWED_HOSTS=["testserver"])
+class GenerationWholeDaysTests(TestCase):
+    """Day ranges start at local midnight, so the oldest day is never cut."""
+
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(
+            email="days@example.com", password="x" * 12
+        )
+        self.device = Device.objects.create(user=self.user, serial_number="GW-DAYS")
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+
+    def _at(self, day_offset, hour, minute=0):
+        local = timezone.localtime().replace(hour=hour, minute=minute, second=0, microsecond=0)
+        return local - timedelta(days=day_offset)
+
+    def test_three_days_include_the_whole_first_morning(self):
+        early = self._at(2, 0, 30)     # just after midnight, two days ago
+        too_old = self._at(3, 23, 30)  # the evening before the window
+        for ts, power in ((early, 1000), (too_old, 2000)):
+            DeviceReading.objects.create(
+                device=self.device, inverter_id=1, timestamp=ts, power=power,
+                queued_offline=False,
+            )
+
+        body = self.client.get(
+            "/api/devices/devices/generation/",
+            {"range": "3d", "device": self.device.id},
+        ).json()
+
+        powers = [p["power_w"] for p in body["points"]]
+        self.assertIn(1000, powers)
+        self.assertNotIn(2000, powers)

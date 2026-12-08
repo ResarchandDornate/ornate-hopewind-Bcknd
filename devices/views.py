@@ -449,6 +449,15 @@ class DeviceViewSet(viewsets.ModelViewSet):
             window = timedelta(days=amount * {"d": 1, "w": 7, "m": 30, "y": 365}[unit])
 
         start = timezone.now() - window
+        if unit != "h":
+            # Day-based ranges cover whole local days: today plus the previous
+            # N-1 days, from midnight. Counting back from "now" started the
+            # window mid-afternoon, so the oldest day was cut in half (and its
+            # daily bar under-counted) even though every reading was stored.
+            first_day = timezone.localdate() - (window - timedelta(days=1))
+            start = timezone.make_aware(
+                datetime.combine(first_day, datetime.min.time())
+            )
 
         def rollup(rows, energy_key=None):
             """Sum per-unit values into one series point per bucket.
