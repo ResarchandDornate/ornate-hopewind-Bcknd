@@ -46,6 +46,7 @@ from devices.services import (
     validate_message,
 )
 from devices.signals import hour_bucket, recompute_aggregate
+from devices.yields import fill_today_energy
 
 logger = logging.getLogger(__name__)
 
@@ -329,6 +330,13 @@ class Command(BaseCommand):
                     len(objs) - len(deduped),
                 )
             objs = list(deduped.values())
+
+            # Loggers that send TKWH as null get today's yield from their own
+            # lifetime counter (LKWH). Never fatal: a failure leaves it empty.
+            try:
+                fill_today_energy(objs)
+            except Exception:
+                logger.exception("Could not derive today's yield for this batch")
 
             with transaction.atomic():
                 # update_conflicts makes a backlog replay or a QoS-1 redelivery
