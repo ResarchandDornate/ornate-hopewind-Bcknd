@@ -471,7 +471,12 @@ class DeviceViewSet(viewsets.ModelViewSet):
 
         # Up to three days, plot only observed readings, grouped into their
         # actual minute buckets. Do not fabricate samples between reports.
-        if window <= timedelta(days=3):
+        # `?detail=readings` (the device page's 1 Week tab) extends that to a
+        # week, so the curve and its MF gaps show instead of daily bars.
+        raw_limit = timedelta(days=3)
+        if request.query_params.get("detail") == "readings":
+            raw_limit = timedelta(days=7)
+        if window <= raw_limit:
             qs = DeviceReading.objects.filter(
                 device__user=request.user, device__is_hidden=False, timestamp__gte=start
             )

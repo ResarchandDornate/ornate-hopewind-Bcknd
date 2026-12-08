@@ -163,8 +163,13 @@ class InverterCommandTests(TestCase):
             self.assertEqual(self.client.post(self.url, {"cmd": "start", "confirm": True}, format="json").status_code, 403)
         pub.assert_not_called()
         self.client.force_authenticate(self.staff)
-        r = self.client.post(self.url, {"cmd": "start", "confirm": True}, format="json")
+        # Force "not configured" explicitly and keep the publisher mocked: on a
+        # server whose env carries the real CMD_MQTT_* settings, the unpatched
+        # call used to publish a real command to HiveMQ.
+        with override_settings(CMD_MQTT_HOST=""), mock.patch(self.PUB) as pub:
+            r = self.client.post(self.url, {"cmd": "start", "confirm": True}, format="json")
         self.assertEqual(r.status_code, 503)              # not configured
+        pub.assert_not_called()
 
     def test_publish_failure_is_logged_and_502(self):
         with self._settings(), mock.patch(self.PUB, side_effect=TimeoutError("no puback")):
