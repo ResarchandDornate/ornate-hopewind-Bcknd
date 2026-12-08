@@ -4,6 +4,7 @@ import sys
 from django.core.management.base import BaseCommand
 
 from devices.mqtt_client import start_mqtt_client, stop_mqtt_client
+from devices.recovery import start_gap_report
 
 
 class Command(BaseCommand):
@@ -20,6 +21,10 @@ class Command(BaseCommand):
 
         signal.signal(signal.SIGINT, shutdown)
         signal.signal(signal.SIGTERM, shutdown)
+
+        # Log what was missed while the server was off, and later whether the
+        # broker's replay filled it. Background thread: never delays connect.
+        start_gap_report()
 
         # Blocks in paho's network loop and reconnects on its own, so a broker
         # restart does not need this process restarted.

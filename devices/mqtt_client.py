@@ -100,7 +100,7 @@ def on_message(client, userdata, msg):
 # CLIENT CONTROL
 # -------------------------------------------------------------------
 
-def new_client(client_id: str) -> mqtt.Client:
+def new_client(client_id: str, clean_session: bool = True) -> mqtt.Client:
     """Construct a paho client across the 1.x/2.x API split.
 
     paho 2.x requires an explicit callback API version as the first argument;
@@ -108,12 +108,22 @@ def new_client(client_id: str) -> mqtt.Client:
     that resolves 1.x should not fail at import.
     """
     if hasattr(mqtt, "CallbackAPIVersion"):
-        return mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id)
-    return mqtt.Client(client_id=client_id)
+        return mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION2, client_id=client_id, clean_session=clean_session
+        )
+    return mqtt.Client(client_id=client_id, clean_session=clean_session)
 
 
 def build_client() -> mqtt.Client:
-    client = new_client(settings.MQTT_CLIENT_ID)
+    # PERSISTENT SESSION. With clean_session=True the broker forgot this
+    # subscriber the moment it disconnected, so every message that arrived
+    # while the worker was down or still starting - including the backlog
+    # HiveMQ replays through the bridge right after a server restart - was
+    # thrown away. With a fixed client id and clean_session=False the broker
+    # keeps our QoS 1 subscriptions and queues those messages for us.
+    # Duplicates on replay are harmless: readings upsert on
+    # (device, inverter, timestamp).
+    client = new_client(settings.MQTT_CLIENT_ID, clean_session=False)
     client.on_connect = on_connect
     client.on_disconnect = on_disconnect
     client.on_message = on_message
