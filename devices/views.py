@@ -806,6 +806,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 "n_str": u.n_str,
                 "spm": u.spm,
                 "tz_off": u.tz_off,
+                "logger_slot": u.bus_id if u.bus_id is not None else u.unit_id,
                 "configured": True,
             }
             for u in device.units.all()
@@ -887,6 +888,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
         """
         from .commands import ALLOWED_COMMANDS, CommandsDisabled, send_command
         from .models import InverterUnit
+        from .services import UnitSlotAmbiguous
 
         if not (request.user.is_staff or request.user.is_superuser):
             return Response({"detail": "Only staff can send inverter commands."},
@@ -914,6 +916,12 @@ class DeviceViewSet(viewsets.ModelViewSet):
         except CommandsDisabled:
             return Response({"detail": "Remote commands are not configured on this server."},
                             status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        except UnitSlotAmbiguous as exc:
+            # Refuse rather than guess: a guessed slot could start or stop the
+            # wrong inverter.
+            return Response({"detail": f"Logger slot for this inverter is not known yet ({exc}). "
+                                       "Wait for its next status message."},
+                            status=status.HTTP_409_CONFLICT)
 
         body = _command_dict(command)
         if command.status == command.PUBLISH_FAILED:

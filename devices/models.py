@@ -799,6 +799,16 @@ class InverterUnit(models.Model):
         default=0,
         help_text="Seconds baked into tup/tdn at commissioning. Subtract before storing.",
     )
+    # The logger numbers its inverters by its own scan order, and that order can
+    # change when an inverter is added (a new SolarEdge took slot 1 and pushed
+    # the Fronius to slot 2). unit_id is the PORTAL's number and follows the
+    # serial; bus_id is whatever slot the logger currently publishes it on
+    # (inv/<bus_id>/...). Null = never mapped: the slot is assumed to equal
+    # unit_id, which is how every unit behaved before this field existed.
+    bus_id = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        help_text="The logger's current slot for this inverter (inv/<bus_id>/ topics).",
+    )
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

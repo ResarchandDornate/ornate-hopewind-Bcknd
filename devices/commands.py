@@ -81,18 +81,24 @@ def send_command(device, unit_id: int, cmd: str, user, site_id: str = "default")
     if not commands_enabled():
         raise CommandsDisabled("CMD_MQTT_HOST is not configured")
 
+    # unit_id is the portal's inverter number (follows the serial). The logger
+    # addresses by its own scan slot, which can differ once inverters are added;
+    # an unresolvable slot raises before anything is logged or published.
+    from .services import slot_for_unit
+    slot = slot_for_unit(device, unit_id)
+
     msgid = f"HW-{timezone.now():%Y%m%d%H%M%S}-{uuid.uuid4().hex[:8]}"
-    topic = command_topic(site_id, device.serial_number, unit_id)
+    topic = command_topic(site_id, device.serial_number, slot)
     command = InverterCommand.objects.create(
         device=device, unit_id=unit_id, site_id=site_id, cmd=cmd,
         msgid=msgid, topic=topic, requested_by=user,
     )
     logger.warning(
-        "INVERTER COMMAND | %s unit=%s cmd=%s msgid=%s by=%s",
-        device.serial_number, unit_id, cmd, msgid, getattr(user, "email", user),
+        "INVERTER COMMAND | %s unit=%s slot=%s cmd=%s msgid=%s by=%s",
+        device.serial_number, unit_id, slot, cmd, msgid, getattr(user, "email", user),
     )
     try:
-        _publish(topic, {"cmd": cmd, "unit": unit_id, "msgid": msgid})
+        _publish(topic, {"cmd": cmd, "unit": slot, "msgid": msgid})
     except Exception as exc:  # noqa: BLE001 — any failure is recorded, not raised
         command.status = InverterCommand.PUBLISH_FAILED
         command.publish_error = f"{type(exc).__name__}: {exc}"[:2000]

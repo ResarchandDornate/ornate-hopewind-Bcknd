@@ -39,7 +39,9 @@ from devices.services import (
     mnre_meter_points,
     mnre_to_internal,
     normalize_reading,
+    UnitSlotAmbiguous,
     parse_gw_status,
+    resolve_unit_id,
     should_save_message,
     unit_spm,
     v2_to_internal,
@@ -49,6 +51,14 @@ from devices.signals import hour_bucket, recompute_aggregate
 from devices.yields import fill_today_energy
 
 logger = logging.getLogger(__name__)
+
+
+def _slot_spm(device, slot):
+    """spm of the inverter currently on this logger slot (None if unknown)."""
+    try:
+        return unit_spm(device, resolve_unit_id(device, int(slot)))
+    except (TypeError, ValueError, UnitSlotAmbiguous):
+        return None
 
 # Every column build_reading_defaults() sets — the upsert's update_fields.
 # Keep in sync with devices.services.build_reading_defaults().
@@ -265,10 +275,22 @@ class Command(BaseCommand):
                     # string arrays. Translate first; v1 payloads pass straight
                     # through untouched.
                     if is_v2_payload(point):
-                        point = v2_to_internal(point, spm=unit_spm(device, point.get("id")))
+                        point = v2_to_internal(point, spm=_slot_spm(device, point.get("id")))
                     cleaned = validate_message(point)
                     normalized = normalize_reading(device_id, cleaned)
                     obj, is_estimated = build_reading_instance(device, normalized)
+                    # The number in the message is the logger's scan slot; the
+                    # reading is stored under the inverter (by serial) that the
+                    # latest inv/<slot>/status put there.
+                    slot = obj.inverter_id
+                    try:
+                        obj.inverter_id = resolve_unit_id(device, slot) or 0
+                    except UnitSlotAmbiguous as exc:
+                        logger.error("Reading NOT stored, slot unmapped | %s", exc)
+                        continue
+                    if obj.inverter_id != slot:
+                        logger.debug("Slot %s -> inverter %s | gw=%s",
+                                     slot, obj.inverter_id, device.serial_number)
                     objs.append(obj)
                     # Keyed by inverter as well as hour: one gateway's slaves
                     # each own a separate hourly row, so recomputing only

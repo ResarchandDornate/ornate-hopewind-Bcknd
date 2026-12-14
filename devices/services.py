@@ -1185,10 +1185,127 @@ def unit_spm(device, unit_id) -> Optional[int]:
     )
 
 
+# ── Logger slot ↔ portal inverter ────────────────────────────────────────────
+# The logger's inv/<n>/ number is its scan slot, which moves when an inverter
+# is added. The portal's inverter number (InverterUnit.unit_id, and
+# DeviceReading.inverter_id) follows the SERIAL instead, so history, charts and
+# remote commands stay with the right physical inverter.
+
+class UnitSlotAmbiguous(Exception):
+    """No status has mapped this slot yet, and assuming slot == inverter would
+    land on a unit known to live on a different slot."""
+
+
+def _slot_of(unit) -> int:
+    return unit.bus_id if unit.bus_id is not None else unit.unit_id
+
+
+def resolve_unit_id(device, bus_id) -> Optional[int]:
+    """Portal inverter number for data the logger published on slot bus_id.
+
+    Raises UnitSlotAmbiguous rather than guess when the slot is unmapped and
+    its identity number belongs to an inverter that has moved elsewhere —
+    storing one inverter's data under another is the failure this prevents.
+    """
+    if bus_id is None:
+        return None
+    from .models import InverterUnit
+    units = list(InverterUnit.objects.filter(device=device).only("unit_id", "bus_id"))
+    for u in units:
+        if u.bus_id == bus_id:
+            return u.unit_id
+    for u in units:
+        if u.unit_id == bus_id:
+            if u.bus_id is None:
+                return u.unit_id
+            raise UnitSlotAmbiguous(
+                f"gw={device.serial_number} slot {bus_id} is unmapped and inverter "
+                f"{u.unit_id} now sits on slot {u.bus_id}"
+            )
+    return bus_id                              # never seen: identity, as before
+
+
+def slot_for_unit(device, unit_id: int) -> int:
+    """The logger slot to address a command to for portal inverter unit_id."""
+    from .models import InverterUnit
+    unit = InverterUnit.objects.filter(device=device, unit_id=unit_id).first()
+    if unit is None:
+        if InverterUnit.objects.filter(device=device, bus_id=unit_id).exists():
+            raise UnitSlotAmbiguous(
+                f"gw={device.serial_number} slot {unit_id} belongs to another inverter"
+            )
+        return unit_id
+    slot = _slot_of(unit)
+    clash = InverterUnit.objects.filter(device=device, bus_id=slot).exclude(pk=unit.pk)
+    if unit.bus_id is None and clash.exists():
+        raise UnitSlotAmbiguous(
+            f"gw={device.serial_number} inverter {unit_id} has no known slot; "
+            f"slot {slot} belongs to inverter {clash.first().unit_id}"
+        )
+    return slot
+
+
+def _unit_for_status(device, bus_id: int, sn: str):
+    """Pick (or create) the InverterUnit an inv/<bus_id>/status belongs to.
+
+    1. A unit already carrying this serial — wherever it used to sit.
+    2. The unit currently on this slot, if either side has no serial to compare.
+    3. Otherwise a NEW inverter: its own row, so the previous occupant's
+       nameplate (rated_kw etc.) is never inherited. It takes inverter number
+       bus_id if free, else the lowest free number.
+    """
+    from .models import InverterUnit
+    units = list(InverterUnit.objects.select_for_update().filter(device=device))
+    if sn:
+        for u in units:
+            if u.serial_number == sn:
+                return u, False
+    holder = next((u for u in units if u.bus_id == bus_id), None) or next(
+        (u for u in units if u.bus_id is None and u.unit_id == bus_id), None
+    )
+    if holder is not None and (not sn or not holder.serial_number):
+        return holder, False
+    taken = {u.unit_id for u in units}
+    number = bus_id
+    if number in taken:
+        number = 1
+        while number in taken:
+            number += 1
+    return InverterUnit(device=device, unit_id=number), True
+
+
+def _stale_move(device, unit, created, bus_id, since) -> Optional[str]:
+    """Why a status must not re-map slots, or None if it may.
+
+    Only a status that would CHANGE the mapping is checked, and only against
+    the `since` of the mapping it would overturn: a logger re-scan restamps
+    every unit's `since`, so a genuine move is never older than the mapping it
+    replaces. Statuses without `since` are not judged.
+    """
+    from .models import InverterUnit
+    if since is None:
+        return None
+    if not created and unit.bus_id is not None and unit.bus_id != bus_id:
+        if unit.state_since and since < unit.state_since:
+            return f"inverter {unit.unit_id} is on slot {unit.bus_id} since {unit.state_since}"
+    holder = InverterUnit.objects.filter(device=device, bus_id=bus_id).exclude(
+        pk=unit.pk if unit.pk else None
+    ).first()
+    if holder is not None and holder.state_since and since < holder.state_since:
+        return f"slot {bus_id} holds inverter {holder.unit_id} since {holder.state_since}"
+    return None
+
+
 def apply_inv_status(device, site_id: str, unit_id: int, doc: Dict[str, Any]):
-    """Upsert one unit's retained status. Carries spm and tz_off."""
+    """Upsert one unit's retained status. Carries spm and tz_off.
+
+    unit_id here is the logger's SLOT (from the topic). The row it lands on is
+    chosen by serial number, and the slot is recorded on it as bus_id.
+    """
+    from django.db import transaction
     from .models import InverterUnit
 
+    bus_id = unit_id
     fields = {"site_id": site_id or ""}
     for src, dst in (
         ("state", "state"), ("reason", "state_reason"), ("sn", "serial_number"),
@@ -1200,14 +1317,42 @@ def apply_inv_status(device, site_id: str, unit_id: int, doc: Dict[str, Any]):
             fields[dst] = doc[src]
     if doc.get("since") is not None:
         fields["state_since"] = datetime.fromtimestamp(doc["since"], tz=ZoneInfo("UTC"))
+    if fields.get("serial_number") is None:
+        fields.pop("serial_number", None)
+    sn = str(fields.get("serial_number") or "")
 
-    unit, created = InverterUnit.objects.update_or_create(
-        device=device, unit_id=unit_id, defaults=fields
-    )
+    with transaction.atomic():
+        unit, created = _unit_for_status(device, bus_id, sn)
+        stale = _stale_move(device, unit, created, bus_id, fields.get("state_since"))
+        if stale:
+            # A broker replays its retained copy on every reconnect, and the
+            # v3.1.1 bridge drops the retain flag, so the local copy can be a
+            # status from BEFORE the logger re-scanned. Letting it move the
+            # serial back would file one inverter's data under another.
+            logger.warning(
+                "Ignored stale inverter status | gw=%s sn=%s slot=%s since=%s — %s",
+                device.serial_number, sn or "-", bus_id, fields.get("state_since"), stale,
+            )
+            return unit
+        # One slot, one inverter: whoever held this slot before has moved.
+        InverterUnit.objects.filter(device=device, bus_id=bus_id).exclude(
+            pk=unit.pk
+        ).update(bus_id=None)
+        moved_from = None if created else _slot_of(unit)
+        for key, value in fields.items():
+            setattr(unit, key, value)
+        unit.bus_id = bus_id
+        unit.save()
+
+    if moved_from is not None and moved_from != bus_id:
+        logger.warning(
+            "Inverter moved slot | gw=%s sn=%s inverter=%s slot %s -> %s",
+            device.serial_number, unit.serial_number or "-", unit.unit_id, moved_from, bus_id,
+        )
     logger.info(
-        "%s inverter unit | gw=%s unit=%s state=%s spm=%s tz_off=%s sn=%s",
+        "%s inverter unit | gw=%s unit=%s slot=%s state=%s spm=%s tz_off=%s sn=%s",
         "Created" if created else "Updated",
-        device.serial_number, unit_id, unit.state, unit.spm, unit.tz_off,
+        device.serial_number, unit.unit_id, bus_id, unit.state, unit.spm, unit.tz_off,
         unit.serial_number or "-",
     )
     return unit
