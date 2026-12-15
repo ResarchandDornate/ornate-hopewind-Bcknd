@@ -1,5 +1,7 @@
 from rest_framework import serializers
 
+from .solar import is_night_fault, strip_fault_fields
+
 from .models import Activation, Device, DeviceAggregate, DeviceReading, Manufacturer
 
 
@@ -125,6 +127,14 @@ class DeviceReadingSerializer(serializers.ModelSerializer):
             "metrics", "queued_offline", "timestamp_is_estimated", "created_at",
         ]
         read_only_fields = ["id", "created_at"]
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # Night-time zero-generation faults are hidden from every screen; the
+        # stored reading is untouched (see solar.is_night_fault).
+        if is_night_fault(instance):
+            strip_fault_fields(data)
+        return data
 
     def get_dc_power(self, obj):
         # Prefer the device's reported DC total (it covers every string); fall

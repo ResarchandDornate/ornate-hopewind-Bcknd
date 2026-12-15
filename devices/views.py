@@ -29,6 +29,7 @@ from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 
 from .models import Activation, Device, DeviceAggregate, DeviceReading, Manufacturer
+from .solar import is_night_fault
 from .mqtt_client import get_last_message_timestamp, mqtt_client
 from .queue_client import queue_depth
 from .serializers import (
@@ -65,10 +66,12 @@ def _mask_to_int(raw) -> int:
 
 def _is_faulted(reading) -> bool:
     """A reading is a fault event if the hardware flag is set OR its bitmask is
-    non-zero."""
-    return bool(getattr(reading, "hw_fault", False)) or _mask_to_int(
+    non-zero - unless it is a night-time zero-generation fault, which is hidden
+    everywhere faults are shown (see solar.is_night_fault)."""
+    faulted = bool(getattr(reading, "hw_fault", False)) or _mask_to_int(
         getattr(reading, "fault_bitmask", None)
     ) > 0
+    return faulted and not is_night_fault(reading)
 
 
 def latest_readings_for(device_ids):
@@ -335,7 +338,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 inverter_id=p["inverter_id"],
                 timestamp=p["latest"],
             )
-        rows = DeviceReading.objects.filter(match)
+        rows = DeviceReading.objects.filter(match).select_related("device")
 
         window = timezone.now() - timedelta(
             minutes=getattr(settings, "DEVICE_ONLINE_WINDOW_MINUTES", 15)
@@ -758,7 +761,11 @@ class DeviceViewSet(viewsets.ModelViewSet):
             DeviceReading.objects.filter(device_id__in=by_id.keys())
             .filter(Q(hw_fault=True) | ~Q(fault_bitmask__in=list(_ZERO_MASKS)))
             .order_by("-timestamp")
-            .select_related("device")[: limit + 200]
+            .select_related("device")
+            # Night faults are skipped below, so a fixed slice could run out
+            # before `limit` visible rows; stream instead, capped for safety.
+            [: limit * 20]
+            .iterator(chunk_size=500)
         )
         history = []
         for reading in candidates:
@@ -845,6 +852,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
             row["is_online"] = (
                 latest.timestamp >= window and not latest.queued_offline
             )
+            night = is_night_fault(latest, device)
             row["latest"] = {
                 "timestamp": latest.timestamp,
                 "voltage": latest.voltage,
@@ -859,8 +867,9 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 "total_energy_kwh": latest.total_energy_kwh,
                 "device_status": latest.device_status,
                 "grid_connected": latest.grid_connected,
-                "hw_fault": latest.hw_fault,
-                "active_faults": latest.active_faults,
+                "hw_fault": latest.hw_fault and not night,
+                "active_faults": [] if night else latest.active_faults,
+                "night_faults_hidden": night,
                 "active_alarms": latest.active_alarms,
                 "queued_offline": latest.queued_offline,
             }
@@ -1076,6 +1085,9 @@ class DeviceViewSet(viewsets.ModelViewSet):
 
         faults, alarms = [], []
         for r in latest_rows:
+            if is_night_fault(r, device):
+                r.active_faults = []
+                r.hw_fault = False
             for f in (r.active_faults or []):
                 faults.append({"unit_id": r.inverter_id, "fault": f})
             for a in (r.active_alarms or []):

@@ -13,6 +13,8 @@ from channels.generic.websocket import AsyncWebsocketConsumer
 from django.db.models import Avg, Max, Min
 from django.utils import timezone
 
+from .solar import is_night_fault
+
 GROUP_NAME = "device_updates"
 
 
@@ -155,7 +157,7 @@ class DeviceConsumer(AsyncWebsocketConsumer):
                     "temperature": latest.temperature,
                     "humidity": latest.humidity,
                     "grid_connected": latest.grid_connected,
-                    "hw_fault": latest.hw_fault,
+                    "hw_fault": bool(latest.hw_fault) and not is_night_fault(latest, device),
                     "status": device.live_status,
                     "timestamp": latest.timestamp.isoformat(),
                     "capacity": capacity,
