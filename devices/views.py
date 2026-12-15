@@ -807,6 +807,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 "spm": u.spm,
                 "tz_off": u.tz_off,
                 "logger_slot": u.bus_id if u.bus_id is not None else u.unit_id,
+                "name": u.name or None,
                 "configured": True,
             }
             for u in device.units.all()
@@ -824,7 +825,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
             .distinct()
         )
         for unit_id in reporting:
-            units.setdefault(unit_id, {"unit_id": unit_id, "configured": False})
+            units.setdefault(unit_id, {"unit_id": unit_id, "name": None, "configured": False})
 
         window = timezone.now() - timedelta(
             minutes=getattr(settings, "DEVICE_ONLINE_WINDOW_MINUTES", 15)
@@ -874,6 +875,35 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 "units": ordered,
             }
         )
+
+    @action(detail=True, methods=["patch"], url_path=r"units/(?P<unit_id>\d+)/rename")
+    def rename_unit(self, request, pk=None, unit_id=None):
+        """Set the display name of one inverter behind this logger.
+
+        PATCH {"name": "..."}; an empty name resets to "Inverter <n>". Scoped
+        like every device edit (get_object() only finds the caller's devices).
+        A unit that has reported but never announced itself gets its
+        InverterUnit row created here, keyed by the portal number as usual.
+        """
+        from .models import InverterUnit
+
+        device = self.get_object()
+        unit_id = int(unit_id)
+        name = str(request.data.get("name", "")).strip()
+        if len(name) > 80:
+            return Response({"detail": "Name must be 80 characters or fewer."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        known = (
+            InverterUnit.objects.filter(device=device, unit_id=unit_id).exists()
+            or DeviceReading.objects.filter(device=device, inverter_id=unit_id).exists()
+        )
+        if not known:
+            return Response({"detail": "No such inverter on this device."},
+                            status=status.HTTP_404_NOT_FOUND)
+        unit, _ = InverterUnit.objects.get_or_create(device=device, unit_id=unit_id)
+        unit.name = name
+        unit.save(update_fields=["name", "updated_at"])
+        return Response({"device": device.pk, "unit_id": unit_id, "name": unit.name or None})
 
     @action(detail=True, methods=["post"], url_path=r"units/(?P<unit_id>\d+)/command")
     def command(self, request, pk=None, unit_id=None):

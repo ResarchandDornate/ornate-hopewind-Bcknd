@@ -809,6 +809,9 @@ class InverterUnit(models.Model):
         null=True, blank=True,
         help_text="The logger's current slot for this inverter (inv/<bus_id>/ topics).",
     )
+    # Display name set by the user in Settings. Blank = "Inverter <unit_id>".
+    # Never written by ingest, so a status message cannot overwrite it.
+    name = models.CharField(max_length=80, blank=True, default="")
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
