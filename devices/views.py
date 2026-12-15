@@ -74,6 +74,42 @@ def _is_faulted(reading) -> bool:
     return faulted and not is_night_fault(reading)
 
 
+def unit_offline_window():
+    """Start of the window an inverter must have produced power in to count as
+    online. Same 20 minutes as the portal's "no data" rule."""
+    minutes = getattr(settings, "UNIT_OFFLINE_AFTER_MINUTES", 20)
+    return timezone.now() - timedelta(minutes=minutes)
+
+
+def generating_units(device_ids, since):
+    """{(device_id, inverter_id)} of units that reported power > 0 since `since`.
+
+    An inverter that keeps talking but produces nothing - SolarEdge sends
+    empty/zero power every 15 min all night - is not "online" in any sense an
+    operator cares about. Online = fresh data AND some generation in the last
+    20 minutes; 20 minutes of only zeros reads as offline.
+    """
+    rows = (
+        DeviceReading.objects.filter(
+            device_id__in=list(device_ids), timestamp__gte=since,
+            power__gt=0, queued_offline=False,
+        )
+        .order_by()
+        .values_list("device_id", "inverter_id")
+        .distinct()
+    )
+    return set(rows)
+
+
+def unit_is_online(latest, generating, since) -> bool:
+    return (
+        latest is not None
+        and not latest.queued_offline
+        and latest.timestamp >= since
+        and (latest.device_id, latest.inverter_id) in generating
+    )
+
+
 def latest_readings_for(device_ids):
     """Newest LIVE reading per device, as {device_id: DeviceReading}.
 
@@ -340,9 +376,8 @@ class DeviceViewSet(viewsets.ModelViewSet):
             )
         rows = DeviceReading.objects.filter(match).select_related("device")
 
-        window = timezone.now() - timedelta(
-            minutes=getattr(settings, "DEVICE_ONLINE_WINDOW_MINUTES", 15)
-        )
+        since = unit_offline_window()
+        generating = generating_units(device_ids, since)
 
         acc = {}
         for r in rows:
@@ -353,7 +388,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
                  "_temp": [], "_volt": [], "last_seen": None},
             )
             d["unit_count"] += 1
-            if r.timestamp >= window and not r.queued_offline:
+            if unit_is_online(r, generating, since):
                 d["units_online"] += 1
             if _is_faulted(r):
                 d["units_faulted"] += 1
@@ -834,9 +869,8 @@ class DeviceViewSet(viewsets.ModelViewSet):
         for unit_id in reporting:
             units.setdefault(unit_id, {"unit_id": unit_id, "name": None, "configured": False})
 
-        window = timezone.now() - timedelta(
-            minutes=getattr(settings, "DEVICE_ONLINE_WINDOW_MINUTES", 15)
-        )
+        since = unit_offline_window()
+        generating = generating_units([device.id], since)
         for unit_id, row in units.items():
             latest = (
                 DeviceReading.objects.filter(device=device, inverter_id=unit_id)
@@ -849,9 +883,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
             if latest is None:
                 row.update(latest=None, is_online=False)
                 continue
-            row["is_online"] = (
-                latest.timestamp >= window and not latest.queued_offline
-            )
+            row["is_online"] = unit_is_online(latest, generating, since)
             night = is_night_fault(latest, device)
             row["latest"] = {
                 "timestamp": latest.timestamp,
@@ -1050,9 +1082,8 @@ class DeviceViewSet(viewsets.ModelViewSet):
         adding every row would multiply it by the number of readings.
         """
         device = self.get_object()
-        window = timezone.now() - timedelta(
-            minutes=getattr(settings, "DEVICE_ONLINE_WINDOW_MINUTES", 15)
-        )
+        since = unit_offline_window()
+        generating = generating_units([device.id], since)
 
         # .order_by() before .distinct() — see the note in units() above.
         unit_ids = list(
@@ -1072,7 +1103,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
             if latest is None:
                 continue
             latest_rows.append(latest)
-            if latest.timestamp >= window and not latest.queued_offline:
+            if unit_is_online(latest, generating, since):
                 online += 1
 
         def _sum(attr):
