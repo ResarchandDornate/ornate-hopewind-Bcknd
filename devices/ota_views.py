@@ -44,7 +44,9 @@ def release_json(r: FirmwareRelease):
 def job_json(j: OtaJob):
     return {
         "id": j.id, "device_id": j.device_id, "serial_number": j.device.serial_number,
-        "device_name": j.device.name, "state": j.state, "progress": j.progress,
+        "device_name": j.device.name, "link_state": j.device.link_state,
+        "link_state_since": j.device.link_state_since, "last_heard_at": j.device.last_ingest_at,
+        "state": j.state, "progress": j.progress,
         "next_chunk": j.next_chunk, "total_chunks": j.total_chunks, "resends": j.resends,
         "attempt": j.attempt, "from_version": j.from_version,
         "reported_version": j.reported_version, "error": j.error,
