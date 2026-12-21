@@ -209,8 +209,23 @@ class OtaEngineTests(TestCase):
         self.bus.run()
         job = self.job("KB-OFF")
         self.assertEqual(job.state, OtaJob.FAILED)
-        self.assertIn("did not answer START_UPDATE after 3 tries", job.error)
+        self.assertIn("no answer to START_UPDATE after 3 tries", job.error)
+        self.assertIn("topic mismatch", job.error)
         self.assertEqual(sum(t.endswith("KB-OFF/ota/command") for t in self.bus.sent), 3)
+
+    def test_logger_dropping_offline_after_start_is_reported(self):
+        from django.utils import timezone
+        d = self.device("KB-DROP")
+        self.bus.add("KB-DROP", silent=True)
+        self.campaign([d])
+        self.bus.engine.tick(); self.bus.pump()
+        Device.objects.filter(pk=d.pk).update(link_state="offline",
+                                              link_state_since=timezone.now())
+        self.bus.run()
+        job = self.job("KB-DROP")
+        self.assertEqual(job.state, OtaJob.FAILED)
+        self.assertIn("DROPPED OFF MQTT", job.error)
+        self.assertEqual(job.events.filter(kind="link").count(), 1)
 
     def test_skip_when_already_on_version(self):
         d = self.device("KB-NEW", fw="v1.2.0")

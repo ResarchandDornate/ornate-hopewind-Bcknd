@@ -402,6 +402,42 @@ class OtaEngine:
         logger.info("OTA %s job=%s %s -> %s %s", job.device.serial_number, job.pk, prev, state,
                     error or message)
 
+    @staticmethod
+    def _hhmm(dt) -> str:
+        from zoneinfo import ZoneInfo
+        return dt.astimezone(ZoneInfo(settings.DEVICE_TIMEZONE)).strftime("%H:%M:%S")
+
+    def _why_silent(self, job: OtaJob, what: str) -> str:
+        """Turn 'the logger said nothing' into the actual reason, using the
+        gateway link state (status topic + MQTT Last Will) we already track."""
+        d = Device.objects.filter(pk=job.device_id).values(
+            "link_state", "link_state_since", "link_reported_at").first() or {}
+        state, since = d.get("link_state"), d.get("link_state_since")
+        started = job.started_at
+        topic = ota_topic(job.device.serial_number, "command")
+        if state == "offline" and since and started and since >= started:
+            secs = int((since - started).total_seconds())
+            return (f"{what}: the logger DROPPED OFF MQTT {secs}s after the update started "
+                    f"(broker published its Last Will at {self._hhmm(since)}) and has not "
+                    "reconnected. Most likely the firmware crashed or rebooted while handling "
+                    "the OTA message — check the logger's serial log at that time.")
+        if state == "offline":
+            when = f" since {self._hhmm(since)}" if since else ""
+            return f"{what}: the logger was already offline{when} — power it up and retry."
+        seen = d.get("link_reported_at")
+        seen_txt = f" (last status {self._hhmm(seen)})" if seen else ""
+        return (f"{what}: the logger is online{seen_txt} but never replied on "
+                f"{ota_topic(job.device.serial_number, 'status')}. Its firmware is not "
+                f"subscribed to {topic} (topic mismatch) or has no OTA support.")
+
+    def _note_link_drop(self, job: OtaJob):
+        """Log once in the job's event trail when its logger drops mid-update."""
+        d = Device.objects.filter(pk=job.device_id).values("link_state", "link_state_since").first() or {}
+        since = d.get("link_state_since")
+        if (d.get("link_state") == "offline" and since and job.started_at and since >= job.started_at
+                and not job.events.filter(kind="link", at__gte=since).exists()):
+            self._event(job, "link", f"logger went OFFLINE at {self._hhmm(since)} (MQTT Last Will)")
+
     def _send_command(self, job: OtaJob, cmd: str, **extra):
         body = {"cmd": cmd, "session_id": job.session_id, **extra}
         self.publish(ota_topic(job.device.serial_number, "command"), json.dumps(body))
@@ -455,14 +491,14 @@ class OtaEngine:
         # 1. timeouts / (re)sends for jobs mid-transfer
         for job in self._jobs(campaign, OtaJob.TRANSFER_STATES):
             fl = self.inflight.get(job.pk)
+            self._note_link_drop(job)
             if job.state == OtaJob.REQUESTED:
                 if fl is None:
                     self._send_start(job, 1)
                 elif now - fl.sent_at >= settings.OTA_READY_TIMEOUT_S:
                     if fl.tries >= settings.OTA_START_TRIES:
-                        self._set_state(job, OtaJob.FAILED, error=(
-                            f"logger did not answer START_UPDATE after {fl.tries} tries "
-                            "(offline, or firmware without OTA support)"))
+                        self._set_state(job, OtaJob.FAILED, error=self._why_silent(
+                            job, f"no answer to START_UPDATE after {fl.tries} tries"))
                     else:
                         self._event(job, "resend", f"START_UPDATE try {fl.tries + 1}")
                         self._send_start(job, fl.tries + 1)
@@ -473,8 +509,8 @@ class OtaEngine:
                     self._send_chunk(job, job.next_chunk, 1)
                 elif now - fl.sent_at >= settings.OTA_ACK_TIMEOUT_S:
                     if fl.tries >= settings.OTA_CHUNK_TRIES:
-                        self._set_state(job, OtaJob.FAILED, error=(
-                            f"chunk {job.next_chunk} not acknowledged after {fl.tries} tries"))
+                        self._set_state(job, OtaJob.FAILED, error=self._why_silent(
+                            job, f"chunk {job.next_chunk} not acknowledged after {fl.tries} tries"))
                     else:
                         job.resends += 1
                         job.save(update_fields=["resends"])
@@ -523,7 +559,11 @@ class OtaEngine:
         job.save(update_fields=["session_id", "total_chunks", "next_chunk", "attempt",
                                 "from_version", "error", "started_at", "finished_at"])
         self._set_state(job, OtaJob.REQUESTED,
-                        f"START_UPDATE session {job.session_id} ({job.total_chunks} chunks)")
+                        f"START_UPDATE session {job.session_id} ({job.total_chunks} chunks) "
+                        f"on {ota_topic(device.serial_number, 'command')}")
+        if device.link_state == "offline":
+            self._event(job, "link", "logger is OFFLINE right now — it will only get the "
+                                     "update if it reconnects within the retry window")
         self._send_start(job, 1)
 
     def _check_post_transfer(self, campaign: OtaCampaign):
