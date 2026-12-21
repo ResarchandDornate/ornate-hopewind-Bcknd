@@ -11,7 +11,9 @@ from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 
 from .models import Device, FirmwareRelease, OtaCampaign, OtaJob
-from .ota import InvalidFirmware, create_release
+from django.http import HttpResponse
+
+from .ota import InvalidFirmware, create_release_from_files
 
 
 class IsStaff(permissions.BasePermission):
@@ -28,7 +30,12 @@ def release_json(r: FirmwareRelease):
         "hardware_revision": r.hardware_revision, "version": r.version,
         "file_name": r.file_name, "file_size": r.file_size, "sha256": r.sha256,
         "signed": bool(r.signature), "embedded_version": r.embedded_version,
-        "embedded_project": r.embedded_project, "notes": r.notes,
+        "embedded_project": r.embedded_project, "chip": r.chip, "notes": r.notes,
+        "assets": [
+            {"id": a.id, "kind": a.kind, "file_name": a.file_name, "file_size": a.file_size,
+             "sha256": a.sha256}
+            for a in r.assets.all().defer("data")
+        ],
         "uploaded_by": getattr(r.uploaded_by, "email", None),
         "created_at": r.created_at,
     }
@@ -66,7 +73,7 @@ class FirmwareReleaseViewSet(viewsets.ViewSet):
     parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def list(self, request):
-        qs = FirmwareRelease.objects.select_related("uploaded_by").defer("data")
+        qs = FirmwareRelease.objects.select_related("uploaded_by").defer("data").prefetch_related("assets")
         return Response([release_json(r) for r in qs])
 
     def retrieve(self, request, pk=None):
@@ -76,14 +83,23 @@ class FirmwareReleaseViewSet(viewsets.ViewSet):
         return Response(release_json(r))
 
     def create(self, request):
-        f = request.FILES.get("file")
-        if f is None:
-            return Response({"detail": "Attach the firmware .bin as 'file'."},
+        """Multipart. Either `file` (the app .bin) or `files` (several files,
+        a whole ESP-IDF build folder, or a .zip of it). The server picks the
+        one application image for OTA and stores the rest as assets."""
+        uploads = request.FILES.getlist("files") + request.FILES.getlist("file")
+        if not uploads:
+            return Response({"detail": "Attach the firmware files as 'files' (or 'file')."},
                             status=status.HTTP_400_BAD_REQUEST)
+        # Browsers send the folder-relative path as the name for folder picks.
+        paths = request.data.getlist("paths") if hasattr(request.data, "getlist") else []
+        files = [
+            (paths[i] if i < len(paths) and paths[i] else f.name, f.read())
+            for i, f in enumerate(uploads)
+        ]
         try:
             with transaction.atomic():  # savepoint: a duplicate must not poison the request
-                r = create_release(
-                    data=f.read(), file_name=f.name, user=request.user,
+                r = create_release_from_files(
+                    files=files, user=request.user,
                     version=request.data.get("version", ""),
                     product=request.data.get("product", "") or "SOLAR_DATALOGGER",
                     hardware_revision=request.data.get("hardware_revision", "") or "V1",
@@ -97,6 +113,28 @@ class FirmwareReleaseViewSet(viewsets.ViewSet):
                                        "version already exists. Bump the version."},
                             status=status.HTTP_400_BAD_REQUEST)
         return Response(release_json(r), status=status.HTTP_201_CREATED)
+
+    @staticmethod
+    def _file(data, name):
+        resp = HttpResponse(bytes(data), content_type="application/octet-stream")
+        safe = name.replace("\\", "/").rsplit("/", 1)[-1].replace('"', "")
+        resp["Content-Disposition"] = f'attachment; filename="{safe}"'
+        return resp
+
+    @action(detail=True, methods=["get"])
+    def download(self, request, pk=None):
+        r = FirmwareRelease.objects.filter(pk=pk).first()
+        if r is None:
+            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+        return self._file(r.data, r.file_name or f"{r.firmware_id}.bin")
+
+    @action(detail=True, methods=["get"], url_path=r"assets/(?P<asset_id>\d+)/download")
+    def asset_download(self, request, pk=None, asset_id=None):
+        from .models import FirmwareAsset
+        a = FirmwareAsset.objects.filter(pk=asset_id, release_id=pk).first()
+        if a is None:
+            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+        return self._file(a.data, a.file_name)
 
 
 class OtaCampaignViewSet(viewsets.ViewSet):

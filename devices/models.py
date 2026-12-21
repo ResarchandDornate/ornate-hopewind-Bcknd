@@ -979,6 +979,8 @@ class FirmwareRelease(models.Model):
     # mislabelled upload is visible before it reaches a logger.
     embedded_version = models.CharField(max_length=32, blank=True, default="")
     embedded_project = models.CharField(max_length=32, blank=True, default="")
+    # Target chip from the image header (esp32s3, esp32, ...).
+    chip = models.CharField(max_length=16, blank=True, default="")
     notes = models.TextField(blank=True, default="")
     data = models.BinaryField()
     uploaded_by = models.ForeignKey(
@@ -996,6 +998,34 @@ class FirmwareRelease(models.Model):
 
     def __str__(self):
         return self.firmware_id
+
+
+class FirmwareAsset(models.Model):
+    """Other build outputs uploaded with a release (bootloader, partition
+    table, ota_data_initial, signature, build info). Stored for the record and
+    for USB/factory flashing; only the release's app image goes over the air."""
+
+    APP = "app"
+    BOOTLOADER = "bootloader"
+    PARTITION_TABLE = "partition_table"
+    OTA_DATA = "ota_data"
+    MERGED_IMAGE = "merged_image"
+    SIGNATURE = "signature"
+    BUILD_INFO = "build_info"
+    OTHER = "other"
+    KIND_CHOICES = [(k, k.replace("_", " ").title()) for k in (
+        APP, BOOTLOADER, PARTITION_TABLE, OTA_DATA, MERGED_IMAGE, SIGNATURE, BUILD_INFO, OTHER)]
+
+    release = models.ForeignKey(FirmwareRelease, on_delete=models.PROTECT, related_name="assets")
+    kind = models.CharField(max_length=24, choices=KIND_CHOICES)
+    file_name = models.CharField(max_length=255)
+    file_size = models.PositiveIntegerField()
+    sha256 = models.CharField(max_length=64)
+    data = models.BinaryField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["id"]
 
 
 class OtaCampaign(models.Model):

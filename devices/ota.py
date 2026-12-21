@@ -125,10 +125,22 @@ def normalise_version(v: str) -> str:
 ESP_IMAGE_MAGIC = 0xE9
 ESP_APP_DESC_MAGIC = 0xABCD5432
 ESP_APP_DESC_OFFSET = 0x20  # 24-byte image header + 8-byte first segment header
+ESP_CHIP_ID_OFFSET = 12     # esp_image_header_t.chip_id (uint16 LE)
+ESP_CHIPS = {0: "esp32", 2: "esp32s2", 5: "esp32c3", 9: "esp32s3", 12: "esp32c2",
+             13: "esp32c6", 16: "esp32h2", 18: "esp32p4", 20: "esp32c61", 23: "esp32c5"}
+PARTITION_TABLE_MAGIC = b"\xAA\x50"
+MAX_BUNDLE_FILES = 40
 
 
 class InvalidFirmware(ValueError):
     pass
+
+
+def esp_chip(data: bytes) -> str:
+    if len(data) < 16 or data[0] != ESP_IMAGE_MAGIC:
+        return ""
+    (cid,) = struct.unpack_from("<H", data, ESP_CHIP_ID_OFFSET)
+    return ESP_CHIPS.get(cid, f"chip-{cid}")
 
 
 def inspect_esp32_image(data: bytes) -> Dict[str, str]:
@@ -144,18 +156,136 @@ def inspect_esp32_image(data: bytes) -> Dict[str, str]:
             f"not an ESP32 application image (first byte 0x{data[0]:02X}, expected 0xE9). "
             "Upload the app .bin, not the .elf, merged flash image or bootloader."
         )
-    info = {"version": "", "project": ""}
+    info = {"version": "", "project": "", "chip": esp_chip(data), "has_app_desc": False}
     (magic,) = struct.unpack_from("<I", data, ESP_APP_DESC_OFFSET)
     if magic == ESP_APP_DESC_MAGIC:
         base = ESP_APP_DESC_OFFSET + 16  # magic, secure_version, reserv1[2]
+        info["has_app_desc"] = True
         info["version"] = data[base:base + 32].split(b"\0", 1)[0].decode("ascii", "replace")
         info["project"] = data[base + 32:base + 64].split(b"\0", 1)[0].decode("ascii", "replace")
     return info
 
 
+def classify_file(name: str, data: bytes) -> str:
+    """Which build output is this? Content first, file name as a tie-breaker."""
+    base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if base.endswith((".sig", ".signature")):
+        return "signature"
+    if base.endswith(".json"):
+        return "build_info"
+    if data[:2] == PARTITION_TABLE_MAGIC:
+        return "partition_table"
+    if "ota_data" in base or (data and len(data) <= 0x4000 and set(data) == {0xFF}):
+        return "ota_data"
+    if data[:1] == bytes([ESP_IMAGE_MAGIC]):
+        if "merged" in base or "flash_image" in base or "factory" in base:
+            return "merged_image"
+        if len(data) > ESP_APP_DESC_OFFSET + 4 and struct.unpack_from(
+                "<I", data, ESP_APP_DESC_OFFSET)[0] == ESP_APP_DESC_MAGIC:
+            return "app"
+        return "bootloader"
+    return "other"
+
+
+# Files worth keeping out of an ESP-IDF build folder / zip; everything else
+# (object files, .elf, .map, CMake state) is ignored.
+_KEEP_SUFFIX = (".bin", ".sig", ".signature")
+_KEEP_JSON = ("project_description.json", "flasher_args.json")
+
+
+def expand_upload(files):
+    """[(name, bytes)] -> [(name, bytes)], unpacking any .zip and dropping
+    files that are not firmware build outputs."""
+    import io
+    import zipfile
+
+    out = []
+    for name, data in files:
+        if name.lower().endswith(".zip"):
+            try:
+                with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                    for info in zf.infolist():
+                        if info.is_dir() or info.file_size > settings.OTA_MAX_FIRMWARE_BYTES:
+                            continue
+                        n = info.filename
+                        low = n.lower().rsplit("/", 1)[-1]
+                        if low.endswith(_KEEP_SUFFIX) or low in _KEEP_JSON:
+                            out.append((n, zf.read(info)))
+            except zipfile.BadZipFile:
+                raise InvalidFirmware(f"{name} is not a valid zip file")
+        else:
+            low = name.lower().rsplit("/", 1)[-1]
+            if low.endswith(_KEEP_SUFFIX) or low in _KEEP_JSON:
+                out.append((name, data))
+    if len(out) > MAX_BUNDLE_FILES:
+        raise InvalidFirmware(f"{len(out)} firmware files found; upload one build at a time")
+    return out
+
+
+def _build_info(files):
+    info = {}
+    for name, data in files:
+        if name.lower().endswith("project_description.json"):
+            try:
+                doc = json.loads(data.decode("utf-8"))
+                info.update({k: doc.get(k) for k in ("target", "app_bin", "project_version",
+                                                       "project_name", "idf_ver") if doc.get(k)})
+            except (ValueError, UnicodeDecodeError):
+                pass
+    return info
+
+
+def create_release_from_files(*, files, user, version: str = "", product: str = "",
+                              hardware_revision: str = "", signature: str = "",
+                              notes: str = "", chip: str = "") -> FirmwareRelease:
+    """A whole build upload: pick the one OTA app image, keep the rest as assets."""
+    from .models import FirmwareAsset
+
+    files = expand_upload(files)
+    if not files:
+        raise InvalidFirmware("no firmware files found (expected the app .bin, or a build "
+                              "folder / zip containing it)")
+    kinds = [(n, d, classify_file(n, d)) for n, d in files]
+    build = _build_info(files)
+    apps = [(n, d) for n, d, k in kinds if k == "app"]
+    if len(apps) > 1 and build.get("app_bin"):
+        named = [a for a in apps if a[0].replace("\\", "/").rsplit("/", 1)[-1] == build["app_bin"]]
+        apps = named or apps
+    if not apps:
+        raise InvalidFirmware("none of the files is an ESP32 application image. The OTA image "
+                              "is the app .bin (e.g. build/<project>.bin), not the bootloader, "
+                              "partition table or merged flash image.")
+    if len(apps) > 1:
+        raise InvalidFirmware("more than one application image: "
+                              + ", ".join(n for n, _ in apps) + ". Upload one build at a time.")
+    app_name, app_data = apps[0]
+    if not signature:
+        for n, d, k in kinds:
+            if k == "signature":
+                try:
+                    signature = d.decode("ascii").strip()
+                except UnicodeDecodeError:
+                    import base64
+                    signature = base64.b64encode(d).decode()
+                break
+    release = create_release(
+        data=app_data, file_name=app_name.replace("\\", "/").rsplit("/", 1)[-1],
+        user=user, version=version or build.get("project_version", ""),
+        product=product, hardware_revision=hardware_revision, signature=signature,
+        notes=notes, chip=chip or build.get("target", ""),
+    )
+    for n, d, k in kinds:
+        if d is app_data:
+            continue
+        FirmwareAsset.objects.create(
+            release=release, kind=k, file_name=n[-255:], file_size=len(d),
+            sha256=hashlib.sha256(d).hexdigest(), data=d)
+    return release
+
+
 def create_release(*, data: bytes, version: str, user, product: str = "SOLAR_DATALOGGER",
                    hardware_revision: str = "V1", signature: str = "", notes: str = "",
-                   file_name: str = "") -> FirmwareRelease:
+                   file_name: str = "", chip: str = "") -> FirmwareRelease:
     if not data:
         raise InvalidFirmware("empty file")
     if len(data) > settings.OTA_MAX_FIRMWARE_BYTES:
@@ -164,6 +294,17 @@ def create_release(*, data: bytes, version: str, user, product: str = "SOLAR_DAT
         )
     version = (version or "").strip()
     info = inspect_esp32_image(data)
+    if not info["has_app_desc"]:
+        raise InvalidFirmware(
+            "this is an ESP32 image but not an application (no app descriptor) — probably the "
+            "bootloader or a merged flash image. Upload the app .bin."
+        )
+    expected = (chip or settings.OTA_EXPECTED_CHIP).strip().lower()
+    if expected and info["chip"] != expected:
+        raise InvalidFirmware(
+            f"this image is built for {info['chip'] or 'an unknown chip'}, the loggers are "
+            f"{expected}. Rebuild with `idf.py set-target {expected}`."
+        )
     if not version:
         version = info["version"]
     if not version:
@@ -181,6 +322,7 @@ def create_release(*, data: bytes, version: str, user, product: str = "SOLAR_DAT
         signature=(signature or "").strip(),
         embedded_version=info["version"][:32],
         embedded_project=info["project"][:32],
+        chip=info["chip"],
         notes=notes or "",
         data=data,
         uploaded_by=user,

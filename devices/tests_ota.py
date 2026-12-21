@@ -23,10 +23,11 @@ OTA_SETTINGS = dict(
 )
 
 
-def make_image(version="1.2.0", size=10_000, project="krishnabox"):
+def make_image(version="1.2.0", size=10_000, project="krishnabox", chip_id=9):
     """Bytes that look like an ESP-IDF app image with an app descriptor."""
     buf = bytearray((i * 7 + 3) % 251 for i in range(size))
     buf[0] = 0xE9
+    struct.pack_into("<H", buf, 12, chip_id)
     struct.pack_into("<I", buf, 0x20, 0xABCD5432)
     buf[0x30:0x50] = version.encode().ljust(32, b"\0")
     buf[0x50:0x70] = project.encode().ljust(32, b"\0")
@@ -323,6 +324,60 @@ class OtaApiTests(TestCase):
         self.assertEqual(r.status_code, 201, r.data)
         self.assertEqual([j["serial_number"] for j in r.data["jobs"]], ["KB-A2"])
         self.assertEqual(r.data["skipped_busy"], ["KB-A1"])
+
+    def test_build_folder_bundle(self):
+        import io
+        import zipfile
+        app = make_image("2.0.0", 6000)
+        boot = bytearray(make_image("x", 3000))
+        boot[0x20:0x24] = b"\0\0\0\0"                       # no app descriptor
+        ptable = b"\xAA\x50" + b"\0" * 3070
+        otad = b"\xFF" * 8192
+        desc = json.dumps({"target": "esp32s3", "app_bin": "krishnabox.bin",
+                           "project_version": "2.0.0"}).encode()
+        files = [
+            ("build/krishnabox.bin", app), ("build/bootloader/bootloader.bin", bytes(boot)),
+            ("build/partition_table/partition-table.bin", ptable),
+            ("build/ota_data_initial.bin", otad), ("build/project_description.json", desc),
+            ("build/CMakeFiles/junk.o", b"junk"), ("build/krishnabox.elf", b"\x7fELF"),
+        ]
+        payload = {"files": [SimpleUploadedFile(n.rsplit("/", 1)[-1], d) for n, d in files],
+                   "paths": [n for n, _ in files]}
+        r = self.c.post("/api/devices/ota/releases/", payload, format="multipart")
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual(r.data["version"], "2.0.0")
+        self.assertEqual(r.data["chip"], "esp32s3")
+        self.assertEqual(r.data["file_name"], "krishnabox.bin")
+        self.assertEqual(sorted(a["kind"] for a in r.data["assets"]),
+                         ["bootloader", "build_info", "ota_data", "partition_table"])
+        rel = FirmwareRelease.objects.get(pk=r.data["id"])
+        self.assertEqual(bytes(rel.data), app)
+        # downloads give back the exact bytes
+        self.assertEqual(self.c.get(f"/api/devices/ota/releases/{rel.id}/download/").content, app)
+        boot_id = next(a["id"] for a in r.data["assets"] if a["kind"] == "bootloader")
+        got = self.c.get(f"/api/devices/ota/releases/{rel.id}/assets/{boot_id}/download/")
+        self.assertEqual(got.content, bytes(boot))
+        # the same build as a zip
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("build/krishnabox.bin", make_image("2.0.1", 6000))
+            zf.writestr("build/bootloader/bootloader.bin", bytes(boot))
+        r = self.c.post("/api/devices/ota/releases/",
+                        {"files": SimpleUploadedFile("build.zip", buf.getvalue())}, format="multipart")
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual(r.data["version"], "2.0.1")
+
+    def test_wrong_chip_and_bootloader_only_rejected(self):
+        f = SimpleUploadedFile("fw.bin", make_image("3.0.0", 5000, chip_id=0))
+        r = self.c.post("/api/devices/ota/releases/", {"file": f}, format="multipart")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("esp32s3", r.data["detail"])
+        boot = bytearray(make_image("x", 3000))
+        boot[0x20:0x24] = b"\0\0\0\0"
+        r = self.c.post("/api/devices/ota/releases/",
+                        {"files": SimpleUploadedFile("bootloader.bin", bytes(boot))}, format="multipart")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("application image", r.data["detail"])
 
     def test_bad_file_400(self):
         f = SimpleUploadedFile("x.bin", b"\x00" * 1000)

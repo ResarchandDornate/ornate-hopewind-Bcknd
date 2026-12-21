@@ -192,6 +192,8 @@ CMD_PUBLISH_TIMEOUT_S = float(os.getenv("CMD_PUBLISH_TIMEOUT_S", 10))
 OTA_TOPIC_ROOT = os.getenv("OTA_TOPIC_ROOT", "devices")
 OTA_DEFAULT_CHUNK_SIZE = int(os.getenv("OTA_DEFAULT_CHUNK_SIZE", 4096))
 OTA_MAX_FIRMWARE_BYTES = int(os.getenv("OTA_MAX_FIRMWARE_BYTES", 8 * 1024 * 1024))
+# Chip every uploaded app image must be built for (image header chip_id).
+OTA_EXPECTED_CHIP = os.getenv("OTA_EXPECTED_CHIP", "esp32s3")
 # Stop-and-wait: resend a chunk not ACKed within this long, give up after N tries.
 OTA_ACK_TIMEOUT_S = float(os.getenv("OTA_ACK_TIMEOUT_S", 20))
 OTA_CHUNK_TRIES = int(os.getenv("OTA_CHUNK_TRIES", 6))
