@@ -952,3 +952,150 @@ class MeterReading(models.Model):
 
     def __str__(self):
         return f"{self.device.serial_number}/meter{self.meter_id} @ {self.timestamp}"
+
+
+# ---------------------------------------------------------------------------
+# Firmware OTA (protocol and engine: devices/ota.py; worker: run_ota)
+#
+# Append-only like InverterCommand: releases, campaigns, jobs and events are
+# never deleted, and every FK is PROTECT so history stays with the device.
+# ---------------------------------------------------------------------------
+
+
+class FirmwareRelease(models.Model):
+    """One immutable firmware BIN. Size and SHA-256 are computed by the server
+    from the uploaded bytes; the signature (if any) comes from the offline
+    release-signing step and is passed through to the logger untouched."""
+
+    product = models.CharField(max_length=64, default="SOLAR_DATALOGGER")
+    hardware_revision = models.CharField(max_length=32, default="V1")
+    version = models.CharField(max_length=32)
+    firmware_id = models.CharField(max_length=128, unique=True)
+    file_name = models.CharField(max_length=255, blank=True, default="")
+    file_size = models.PositiveIntegerField()
+    sha256 = models.CharField(max_length=64, db_index=True)
+    signature = models.TextField(blank=True, default="")
+    # Version/project read out of the ESP-IDF app descriptor in the BIN, so a
+    # mislabelled upload is visible before it reaches a logger.
+    embedded_version = models.CharField(max_length=32, blank=True, default="")
+    embedded_project = models.CharField(max_length=32, blank=True, default="")
+    notes = models.TextField(blank=True, default="")
+    data = models.BinaryField()
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="firmware_releases"
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["product", "hardware_revision", "version"], name="uniq_fw_release"
+            )
+        ]
+
+    def __str__(self):
+        return self.firmware_id
+
+
+class OtaCampaign(models.Model):
+    """One rollout of a release to a set of loggers (all, or a selection)."""
+
+    RUNNING, PAUSED, CANCELLED, COMPLETED = "running", "paused", "cancelled", "completed"
+    STATUS_CHOICES = [
+        (RUNNING, "Running"), (PAUSED, "Paused"),
+        (CANCELLED, "Cancelled"), (COMPLETED, "Completed"),
+    ]
+
+    name = models.CharField(max_length=128, blank=True, default="")
+    release = models.ForeignKey(FirmwareRelease, on_delete=models.PROTECT, related_name="campaigns")
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=RUNNING, db_index=True)
+    chunk_size = models.PositiveIntegerField(
+        default=4096, validators=[MinValueValidator(256), MaxValueValidator(65536)]
+    )
+    # How many loggers download at once. Each one is stop-and-wait on its own.
+    max_parallel = models.PositiveSmallIntegerField(
+        default=5, validators=[MinValueValidator(1), MaxValueValidator(500)]
+    )
+    skip_if_current = models.BooleanField(default=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="ota_campaigns"
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.name or self.release.firmware_id} ({self.status})"
+
+
+class OtaJob(models.Model):
+    """One logger inside a campaign: its own session and transfer state."""
+
+    QUEUED = "queued"
+    REQUESTED = "requested"        # START_UPDATE + metadata sent, waiting READY
+    DOWNLOADING = "downloading"    # chunks flowing, stop-and-wait
+    VERIFYING = "verifying"        # all chunks ACKed; device checks hash/signature
+    INSTALLING = "installing"
+    REBOOTING = "rebooting"
+    SUCCESS = "success"
+    ROLLBACK = "rollback"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    SKIPPED = "skipped"            # already on the release version
+    STATE_CHOICES = [(s, s.title()) for s in (
+        QUEUED, REQUESTED, DOWNLOADING, VERIFYING, INSTALLING, REBOOTING,
+        SUCCESS, ROLLBACK, FAILED, CANCELLED, SKIPPED,
+    )]
+    TRANSFER_STATES = (REQUESTED, DOWNLOADING)
+    POST_TRANSFER_STATES = (VERIFYING, INSTALLING, REBOOTING)
+    ACTIVE_STATES = TRANSFER_STATES + POST_TRANSFER_STATES
+    FINAL_STATES = (SUCCESS, ROLLBACK, FAILED, CANCELLED, SKIPPED)
+
+    campaign = models.ForeignKey(OtaCampaign, on_delete=models.PROTECT, related_name="jobs")
+    device = models.ForeignKey(Device, on_delete=models.PROTECT, related_name="ota_jobs")
+    state = models.CharField(max_length=16, choices=STATE_CHOICES, default=QUEUED, db_index=True)
+    session_id = models.PositiveBigIntegerField(null=True, blank=True, db_index=True)
+    total_chunks = models.PositiveIntegerField(default=0)
+    # Chunks the logger has ACKed (= index of the next chunk to send).
+    next_chunk = models.PositiveIntegerField(default=0)
+    resends = models.PositiveIntegerField(default=0)
+    attempt = models.PositiveSmallIntegerField(default=0)
+    from_version = models.CharField(max_length=32, blank=True, default="")
+    reported_version = models.CharField(max_length=32, blank=True, default="")
+    error = models.TextField(blank=True, default="")
+    started_at = models.DateTimeField(null=True, blank=True)
+    last_activity_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["campaign_id", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["campaign", "device"], name="uniq_ota_job")
+        ]
+
+    @property
+    def progress(self) -> float:
+        if self.state == self.SUCCESS:
+            return 100.0
+        if not self.total_chunks:
+            return 0.0
+        return round(100.0 * self.next_chunk / self.total_chunks, 1)
+
+    def __str__(self):
+        return f"{self.device.serial_number} {self.state} {self.next_chunk}/{self.total_chunks}"
+
+
+class OtaEvent(models.Model):
+    """Audit trail for a job: state changes, resends, device messages, errors."""
+
+    job = models.ForeignKey(OtaJob, on_delete=models.PROTECT, related_name="events")
+    at = models.DateTimeField(auto_now_add=True, db_index=True)
+    kind = models.CharField(max_length=24)
+    message = models.TextField(blank=True, default="")
+    detail = models.JSONField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["at", "id"]

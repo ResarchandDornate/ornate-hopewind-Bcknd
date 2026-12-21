@@ -182,6 +182,24 @@ CMD_MQTT_PORT = int(os.getenv("CMD_MQTT_PORT", 8883))
 CMD_MQTT_USERNAME = os.getenv("CMD_MQTT_USERNAME") or None
 CMD_MQTT_PASSWORD = os.getenv("CMD_MQTT_PASSWORD") or None
 CMD_PUBLISH_TIMEOUT_S = float(os.getenv("CMD_PUBLISH_TIMEOUT_S", 10))
+
+# --- Firmware OTA over MQTT (devices/ota.py, `manage.py run_ota`) ---------
+# Uses the same broker credentials as commands (CMD_MQTT_*): the loggers only
+# talk to HiveMQ, and OTA replies are not bridged, so the OTA worker holds its
+# own connection there for both directions. Topics:
+#   <OTA_TOPIC_ROOT>/<serial>/ota/{command,metadata,data}   server -> logger
+#   <OTA_TOPIC_ROOT>/<serial>/ota/{ack,request,status}      logger -> server
+OTA_TOPIC_ROOT = os.getenv("OTA_TOPIC_ROOT", "devices")
+OTA_DEFAULT_CHUNK_SIZE = int(os.getenv("OTA_DEFAULT_CHUNK_SIZE", 4096))
+OTA_MAX_FIRMWARE_BYTES = int(os.getenv("OTA_MAX_FIRMWARE_BYTES", 8 * 1024 * 1024))
+# Stop-and-wait: resend a chunk not ACKed within this long, give up after N tries.
+OTA_ACK_TIMEOUT_S = float(os.getenv("OTA_ACK_TIMEOUT_S", 20))
+OTA_CHUNK_TRIES = int(os.getenv("OTA_CHUNK_TRIES", 6))
+# START_UPDATE resent if no READY/REJECTED within this long, N tries in all.
+OTA_READY_TIMEOUT_S = float(os.getenv("OTA_READY_TIMEOUT_S", 60))
+OTA_START_TRIES = int(os.getenv("OTA_START_TRIES", 3))
+# After the last chunk: how long to wait for SUCCESS / ROLLBACK / FAILED.
+OTA_FINAL_TIMEOUT_S = float(os.getenv("OTA_FINAL_TIMEOUT_S", 900))
 # Timezone the devices stamp their readings in (firmware contract).
 DEVICE_TIMEZONE = os.getenv("DEVICE_TIMEZONE", "Asia/Kolkata")
 # A device counts as "online" if a live reading arrived within this many minutes.

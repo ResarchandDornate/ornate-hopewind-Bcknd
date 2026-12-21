@@ -42,14 +42,14 @@ class DeviceSerializer(serializers.ModelSerializer):
         model = Device
         fields = [
             "id", "user", "manufacturer", "manufacturer_id", "name", "device_type",
-            "model", "description", "serial_number", "firmware_version", "capacity",
+            "model", "description", "serial_number", "firmware_version", "firmware_reported", "capacity",
             "installation_date", "address", "city", "state", "country", "latitude",
             "longitude", "is_hidden", "status", "is_online", "last_seen",
             "last_heard_at", "link_state", "link_state_since", "link_path",
             "poll_interval_s", "units_configured", "units_answering",
             "created_at", "updated_at",
         ]
-        read_only_fields = ["id", "user", "created_at", "updated_at"]
+        read_only_fields = ["id", "user", "firmware_reported", "created_at", "updated_at"]
 
     def validate_serial_number(self, value):
         # Exclude self on update, or every PATCH that echoes the serial back

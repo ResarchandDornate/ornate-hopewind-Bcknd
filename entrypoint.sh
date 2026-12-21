@@ -24,7 +24,11 @@ elif [ "$ROLE" = "queue" ]; then
     echo "Starting queue batch worker..."
     exec python manage.py consume_device_queue
 
+elif [ "$ROLE" = "ota" ]; then
+    echo "Starting firmware OTA worker..."
+    exec python manage.py run_ota
+
 else
-    echo "Unknown ROLE '$ROLE' (expected web, mqtt or queue)" >&2
+    echo "Unknown ROLE '$ROLE' (expected web, mqtt, queue or ota)" >&2
     exit 1
 fi
